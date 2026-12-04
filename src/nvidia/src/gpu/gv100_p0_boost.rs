@@ -395,6 +395,496 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     delay_us(VR_SETTLE_US);
 }
 
+/// Result classification for the independent stock-digital-reference experiment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StockP0Rollback {
+    Verified,
+    Unsafe,
+}
+
+/// This deliberately describes register-control evidence, not analog V/F parity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StockP0Error {
+    InvalidReference,
+    InvalidTarget(u16),
+    NotGv100(u32),
+    Read(u32),
+    Write(u32),
+    PwmTriggerTimeout,
+    Pwm0Drift,
+    PwmReadbackMismatch,
+    NafllNotReady(u32),
+    NafllReadbackMismatch(u32),
+    SensorFailed,
+    Failed { rollback: StockP0Rollback },
+}
+
+/// Saved raw controls for the bounded stock-PWM experiment.  `raw_req` retains
+/// the original override bits; it is never reconstructed on teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StockP0Session {
+    raw_pwm0: u32,
+    raw_pwm1: u32,
+    raw_ldiv0: u32,
+    raw_ldiv1: u32,
+    raw_req: [u32; 4],
+    ref_duty: u32,
+    initial_max_gpc: u16,
+    cur_gpc: u16,
+    tier: ThermalTier,
+    sensor_latched: bool,
+    firmware_voltage: bool,
+}
+
+const STOCK_DUTY_MIN: u32 = 88;
+const STOCK_DUTY_MAX: u32 = 92;
+const STOCK_PWM_STEP: u32 = 4;
+
+#[inline]
+fn stock_read<R: RegisterIo>(regs: &mut R, off: u32) -> Result<u32, StockP0Error> {
+    match regs.read32(off) {
+        Ok(v) if !is_bus_error(v) => Ok(v),
+        _ => Err(StockP0Error::Read(off)),
+    }
+}
+
+#[inline]
+fn stock_write<R: RegisterIo>(regs: &mut R, off: u32, v: u32) -> Result<(), StockP0Error> {
+    regs.write32(off, v).map_err(|_| StockP0Error::Write(off))
+}
+
+fn stock_locked_req<R: RegisterIo>(regs: &mut R, base: u32) -> Result<u32, StockP0Error> {
+    let ctrl = stock_read(regs, base + NAFLL_OFF_CTRL)?;
+    if (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
+        return Err(StockP0Error::NafllNotReady(base));
+    }
+    stock_read(regs, base + NAFLL_OFF_SW_FREQ_REQ)
+}
+
+fn stock_set_req<R: RegisterIo>(regs: &mut R, base: u32, raw: u32) -> Result<(), StockP0Error> {
+    stock_write(regs, base + NAFLL_OFF_SW_FREQ_REQ, raw)?;
+    let got = stock_locked_req(regs, base)?;
+    if got != raw {
+        Err(StockP0Error::NafllReadbackMismatch(base))
+    } else {
+        Ok(())
+    }
+}
+
+fn stock_ramp_one<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    base: u32,
+    to_raw: u32,
+    delay_us: &mut D,
+) -> Result<(), StockP0Error> {
+    let mut cur = stock_locked_req(regs, base)?;
+    let target = ((to_raw & NAFLL_NDIV_MASK) >> 4) as u16;
+    loop {
+        let now = ((cur & NAFLL_NDIV_MASK) >> 4) as u16;
+        if now == target {
+            break;
+        }
+        let next = if now < target {
+            now.saturating_add(RAMP_STEP_NDIV).min(target)
+        } else {
+            now.saturating_sub(RAMP_STEP_NDIV).max(target)
+        };
+        // An intermediate must be an active override too; preserving boot's
+        // clear override bit would defer every step to one final jump.
+        let next_raw = (cur & !(NAFLL_NDIV_MASK | NAFLL_SW_OVERRIDE_NDIV))
+            | ((next as u32) << 4)
+            | NAFLL_SW_OVERRIDE_NDIV;
+        stock_set_req(regs, base, next_raw)?;
+        cur = next_raw;
+        delay_us(RAMP_DELAY_US);
+    }
+    // Restore exact original override/control bits only after reaching its NDIV.
+    if cur != to_raw {
+        stock_set_req(regs, base, to_raw)?;
+    }
+    Ok(())
+}
+
+fn stock_ramp_all<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    targets: [u32; 4],
+    delay_us: &mut D,
+) -> Result<(), StockP0Error> {
+    let mut cur = [0; 4];
+    for i in 0..4 {
+        cur[i] = stock_locked_req(regs, NAFLLS[i])?;
+    }
+    loop {
+        let mut moved = false;
+        for i in 0..4 {
+            let now = ((cur[i] & NAFLL_NDIV_MASK) >> 4) as u16;
+            let target = ((targets[i] & NAFLL_NDIV_MASK) >> 4) as u16;
+            if now == target {
+                continue;
+            }
+            let next = if now < target {
+                now.saturating_add(RAMP_STEP_NDIV).min(target)
+            } else {
+                now.saturating_sub(RAMP_STEP_NDIV).max(target)
+            };
+            let raw = (cur[i] & !(NAFLL_NDIV_MASK | NAFLL_SW_OVERRIDE_NDIV))
+                | ((next as u32) << 4)
+                | NAFLL_SW_OVERRIDE_NDIV;
+            stock_set_req(regs, NAFLLS[i], raw)?;
+            cur[i] = raw;
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+        delay_us(RAMP_DELAY_US);
+    }
+    // Only after the requested NDIV has been reached may a saved raw request
+    // restore its original override bits.
+    for i in 0..4 {
+        if cur[i] != targets[i] {
+            stock_set_req(regs, NAFLLS[i], targets[i])?;
+        }
+    }
+    Ok(())
+}
+
+fn stock_pwm_to<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_duty: u32,
+    delay_us: &mut D,
+) -> Result<(), StockP0Error> {
+    let p0 = stock_read(regs, VID0_PWM_0)?;
+    // The captured NVIDIA reference has a raw PWM0 of exactly 0x000000a0.
+    // High bits are not accepted as an equivalent period representation.
+    if p0 != P0_VID_PERIOD {
+        return Err(StockP0Error::InvalidReference);
+    }
+    let mut p1 = stock_read(regs, VID0_PWM_1)?;
+    let mut duty = p1 & 0x0fff;
+    while duty != target_duty {
+        let next = if duty < target_duty {
+            duty.saturating_add(STOCK_PWM_STEP).min(target_duty)
+        } else {
+            duty.saturating_sub(STOCK_PWM_STEP).max(target_duty)
+        };
+        let requested = (p1 & !(0x0fff | VID_PWM_TRIGGER)) | next | VID_PWM_TRIGGER;
+        // REA shows the stock path commits the exact raw period before every
+        // duty trigger, even though the period remains unchanged at 0xa0.
+        // A failed or altered period command is in-flight/unverified: do not
+        // issue a duty trigger or attempt a rollback command after it.
+        if stock_write(regs, VID0_PWM_0, p0).is_err() || stock_read(regs, VID0_PWM_0) != Ok(p0) {
+            return Err(StockP0Error::Pwm0Drift);
+        }
+        stock_write(regs, VID0_PWM_1, requested)?;
+        let mut cleared = false;
+        for _ in 0..VID_POLL_LIMIT {
+            p1 = stock_read(regs, VID0_PWM_1)?;
+            if (p1 & VID_PWM_TRIGGER) == 0 {
+                cleared = true;
+                break;
+            }
+            delay_us(10);
+        }
+        if !cleared {
+            return Err(StockP0Error::PwmTriggerTimeout);
+        }
+        if stock_read(regs, VID0_PWM_0)? != p0 {
+            return Err(StockP0Error::Pwm0Drift);
+        }
+        if (p1 & 0x0fff) != next
+            || (p1 & !(0x0fff | VID_PWM_TRIGGER)) != (requested & !(0x0fff | VID_PWM_TRIGGER))
+        {
+            return Err(StockP0Error::PwmReadbackMismatch);
+        }
+        duty = next;
+        // Each committed PWM point gets its own bounded VR settle interval.
+        delay_us(VR_SETTLE_US);
+    }
+    Ok(())
+}
+
+impl StockP0Session {
+    /// Starts from an already BDF-resolved, original-driver reference packed as
+    /// `(period << 16) | duty`. It never synthesizes a voltage from an NDIV.
+    #[inline(never)]
+    pub fn begin<R: RegisterIo, D: FnMut(u32)>(
+        regs: &mut R,
+        packed_reference: u32,
+        target_gpc: u16,
+        delay_us: D,
+    ) -> Result<Self, StockP0Error> {
+        Self::begin_inner(regs, packed_reference, target_gpc, false, delay_us)
+    }
+
+    /// Firmware owns the voltage rails before this constructor is called. The
+    /// session therefore validates, but never writes, either PWM register.
+    #[inline(never)]
+    pub fn begin_firmware_voltage<R: RegisterIo, D: FnMut(u32)>(
+        regs: &mut R,
+        packed_reference: u32,
+        target_gpc: u16,
+        delay_us: D,
+    ) -> Result<Self, StockP0Error> {
+        Self::begin_inner(regs, packed_reference, target_gpc, true, delay_us)
+    }
+
+    fn begin_inner<R: RegisterIo, D: FnMut(u32)>(
+        regs: &mut R,
+        packed_reference: u32,
+        target_gpc: u16,
+        firmware_voltage: bool,
+        mut delay_us: D,
+    ) -> Result<Self, StockP0Error> {
+        let (period, duty) = crate::gpu::pmu_volt::decode_stock_pwm_reference(packed_reference)
+            .ok_or(StockP0Error::InvalidReference)?;
+        let uv = crate::gpu::pmu_volt::logic_rail_uv_from_pwm(period, duty)
+            .ok_or(StockP0Error::InvalidReference)?;
+        if period != P0_VID_PERIOD
+            || !(STOCK_DUTY_MIN..=STOCK_DUTY_MAX).contains(&duty)
+            || !(800_000..=1_050_000).contains(&uv)
+        {
+            return Err(StockP0Error::InvalidReference);
+        }
+        if !(MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&target_gpc) {
+            return Err(StockP0Error::InvalidTarget(target_gpc));
+        }
+        let boot = stock_read(regs, PMC_BOOT_0)?;
+        if boot != BOOT0_GV100 {
+            return Err(StockP0Error::NotGv100(boot));
+        }
+        // Entire raw state is captured before the first write.
+        let raw_pwm0 = stock_read(regs, VID0_PWM_0)?;
+        let raw_pwm1 = stock_read(regs, VID0_PWM_1)?;
+        let current_duty = raw_pwm1 & 0x0fff;
+        if raw_pwm0 != P0_VID_PERIOD
+            || (raw_pwm1 & VID_PWM_TRIGGER) != 0
+            || current_duty == 0
+            || current_duty > duty
+            || duty > period
+        {
+            return Err(StockP0Error::InvalidReference);
+        }
+        if firmware_voltage && current_duty != duty {
+            return Err(StockP0Error::InvalidReference);
+        }
+        let raw_ldiv0 = stock_read(regs, LDIV_0)?;
+        let raw_ldiv1 = stock_read(regs, LDIV_1)?;
+        let mut raw_req = [0; 4];
+        for i in 0..4 {
+            raw_req[i] = stock_locked_req(regs, NAFLLS[i])?;
+        }
+        let start_gpc = ((raw_req[3] & NAFLL_NDIV_MASK) >> 4) as u16;
+        if !(MIN_SAFE_GPC_NDIV..=172).contains(&start_gpc) {
+            return Err(StockP0Error::InvalidTarget(start_gpc));
+        }
+        let mut session = Self {
+            raw_pwm0,
+            raw_pwm1,
+            raw_ldiv0,
+            raw_ldiv1,
+            raw_req,
+            ref_duty: duty,
+            initial_max_gpc: target_gpc,
+            cur_gpc: start_gpc,
+            tier: ThermalTier::Full,
+            sensor_latched: false,
+            firmware_voltage,
+        };
+        let targets = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc];
+        let mut target_raw = raw_req;
+        for i in 0..4 {
+            target_raw[i] = (target_raw[i] & !(NAFLL_NDIV_MASK | NAFLL_SW_OVERRIDE_NDIV))
+                | ((targets[i] as u32) << 4)
+                | NAFLL_SW_OVERRIDE_NDIV;
+        }
+        let result = (|| {
+            if !firmware_voltage {
+                stock_pwm_to(regs, duty, &mut delay_us)?;
+                delay_us(VR_SETTLE_US);
+            }
+            stock_write(regs, LDIV_0, P0_LDIV_VAL)?;
+            if stock_read(regs, LDIV_0)? != P0_LDIV_VAL {
+                return Err(StockP0Error::Write(LDIV_0));
+            }
+            stock_write(regs, LDIV_1, P0_LDIV_VAL)?;
+            if stock_read(regs, LDIV_1)? != P0_LDIV_VAL {
+                return Err(StockP0Error::Write(LDIV_1));
+            }
+            stock_ramp_all(regs, target_raw, &mut delay_us)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            // An in-flight PWM command is not safe to supersede or roll back.
+            if !firmware_voltage
+                && (error == StockP0Error::PwmTriggerTimeout || error == StockP0Error::Pwm0Drift)
+            {
+                return Err(StockP0Error::Failed {
+                    rollback: StockP0Rollback::Unsafe,
+                });
+            }
+            return Err(match session.restore(regs, &mut delay_us) {
+                Ok(()) => StockP0Error::Failed {
+                    rollback: StockP0Rollback::Verified,
+                },
+                Err(_) => StockP0Error::Failed {
+                    rollback: StockP0Rollback::Unsafe,
+                },
+            });
+        }
+        session.cur_gpc = target_gpc;
+        Ok(session)
+    }
+
+    fn safe_restore_clocks<R: RegisterIo, D: FnMut(u32)>(
+        &self,
+        regs: &mut R,
+        delay_us: &mut D,
+    ) -> Result<(), StockP0Error> {
+        stock_ramp_all(regs, self.raw_req, delay_us)?;
+        stock_write(regs, LDIV_0, self.raw_ldiv0)?;
+        if stock_read(regs, LDIV_0)? != self.raw_ldiv0 {
+            return Err(StockP0Error::Write(LDIV_0));
+        }
+        stock_write(regs, LDIV_1, self.raw_ldiv1)?;
+        if stock_read(regs, LDIV_1)? != self.raw_ldiv1 {
+            return Err(StockP0Error::Write(LDIV_1));
+        }
+        Ok(())
+    }
+
+    /// Sensor failures latch the conservative floor and prohibit later raises.
+    #[inline(never)]
+    pub fn tick<R: RegisterIo, D: FnMut(u32)>(
+        &mut self,
+        regs: &mut R,
+        mut delay_us: D,
+    ) -> Result<Option<(u32, u32)>, StockP0Error> {
+        let raw = match stock_read(regs, THERM_TEMP_C) {
+            Ok(v) => v,
+            Err(_) => {
+                self.sensor_latched = true;
+                self.force_backoff(regs, 160, &mut delay_us)?;
+                return Err(StockP0Error::SensorFailed);
+            }
+        };
+        let temp = raw & 0x1ff;
+        let next_tier = match self.tier {
+            ThermalTier::Full if temp >= TEMP_HOT_ENTER_C => ThermalTier::Hot,
+            ThermalTier::Full if temp >= TEMP_WARM_ENTER_C => ThermalTier::Warm,
+            ThermalTier::Warm if temp >= TEMP_HOT_ENTER_C => ThermalTier::Hot,
+            ThermalTier::Warm if temp <= TEMP_WARM_EXIT_C => ThermalTier::Full,
+            ThermalTier::Hot if temp <= TEMP_WARM_EXIT_C => ThermalTier::Full,
+            ThermalTier::Hot if temp <= TEMP_HOT_EXIT_C => ThermalTier::Warm,
+            x => x,
+        };
+        let cap = if self.sensor_latched {
+            160
+        } else {
+            self.initial_max_gpc
+        };
+        let next = match next_tier {
+            ThermalTier::Full => cap,
+            ThermalTier::Warm => cap.min(WARM_GPC_NDIV),
+            ThermalTier::Hot => cap.min(HOT_GPC_NDIV),
+        };
+        if next == self.cur_gpc {
+            self.tier = next_tier;
+            return Ok(None);
+        }
+        if self.set_gpc(regs, next, &mut delay_us).is_err() {
+            self.sensor_latched = true;
+            self.initial_max_gpc = self.initial_max_gpc.min(HOT_GPC_NDIV);
+            return Err(StockP0Error::Failed {
+                rollback: StockP0Rollback::Unsafe,
+            });
+        }
+        self.tier = next_tier;
+        Ok(Some((temp, ndiv_to_khz(next))))
+    }
+
+    /// Parent ECC/backoff policy can only lower this session; it cannot retune PWM.
+    pub fn force_backoff<R: RegisterIo, D: FnMut(u32)>(
+        &mut self,
+        regs: &mut R,
+        cap_gpc: u16,
+        delay_us: &mut D,
+    ) -> Result<(), StockP0Error> {
+        let cap = cap_gpc.min(MAX_SAFE_GPC_NDIV);
+        self.initial_max_gpc = self.initial_max_gpc.min(cap);
+        if self.cur_gpc > cap {
+            self.set_gpc(regs, cap, delay_us)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn cur_gpc_ndiv(&self) -> u16 {
+        self.cur_gpc
+    }
+
+    #[inline]
+    pub const fn max_gpc_ndiv(&self) -> u16 {
+        self.initial_max_gpc
+    }
+
+    #[inline]
+    pub const fn reference_duty(&self) -> u32 {
+        self.ref_duty
+    }
+
+    #[inline]
+    pub const fn control_equivalent_uv(&self) -> u32 {
+        300_000 + (self.ref_duty * 1_000_000) / P0_VID_PERIOD
+    }
+
+    #[inline]
+    pub const fn original_gpc_ndiv(&self) -> u16 {
+        ((self.raw_req[3] & NAFLL_NDIV_MASK) >> 4) as u16
+    }
+
+    fn set_gpc<R: RegisterIo, D: FnMut(u32)>(
+        &mut self,
+        regs: &mut R,
+        target: u16,
+        delay_us: &mut D,
+    ) -> Result<(), StockP0Error> {
+        let cur = stock_locked_req(regs, NAFLL_GPC)?;
+        let raw = (cur & !(NAFLL_NDIV_MASK | NAFLL_SW_OVERRIDE_NDIV))
+            | ((target as u32) << 4)
+            | NAFLL_SW_OVERRIDE_NDIV;
+        stock_ramp_one(regs, NAFLL_GPC, raw, delay_us)?;
+        self.cur_gpc = target;
+        Ok(())
+    }
+
+    /// Clocks and LDIV are restored and verified before PWM is permitted to fall.
+    #[inline(never)]
+    pub fn restore<R: RegisterIo, D: FnMut(u32)>(
+        &self,
+        regs: &mut R,
+        delay_us: &mut D,
+    ) -> Result<(), StockP0Error> {
+        self.safe_restore_clocks(regs, delay_us)?;
+        // Firmware remains responsible for voltage restoration, and must only
+        // lower it after this successful clock/LDIV restore result.
+        if self.firmware_voltage {
+            return Ok(());
+        }
+        stock_pwm_to(regs, self.raw_pwm1 & 0x0fff, delay_us)?;
+        // The duty reached its saved value by bounded steps; restore remaining
+        // raw control bits exactly only after the clock rollback is verified.
+        stock_write(regs, VID0_PWM_1, self.raw_pwm1)?;
+        if stock_read(regs, VID0_PWM_0)? != self.raw_pwm0
+            || stock_read(regs, VID0_PWM_1)? != self.raw_pwm1
+        {
+            return Err(StockP0Error::PwmReadbackMismatch);
+        }
+        delay_us(VR_SETTLE_US);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +1013,247 @@ mod tests {
             boost_gv100_p0(&mut gv, 250, |_| {}),
             P0BoostStatus::InvalidTarget(250)
         );
+    }
+
+    struct StockMock {
+        regs: BTreeMap<u32, u32>,
+        writes: std::vec::Vec<(u32, u32)>,
+        never_clear: bool,
+        mismatch_pwm: bool,
+        drift_pwm0: bool,
+        bad_pwm0_write: bool,
+        fail_temp: bool,
+        fail_write: Option<u32>,
+    }
+    impl StockMock {
+        fn new(duty: u32) -> Self {
+            let mut regs = BTreeMap::new();
+            regs.insert(PMC_BOOT_0, BOOT0_GV100);
+            regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+            regs.insert(VID0_PWM_1, 0x5500_0000 | duty);
+            regs.insert(LDIV_0, 0x8710_0001);
+            regs.insert(LDIV_1, 0x8710_0001);
+            regs.insert(THERM_TEMP_C, 38);
+            for &base in &NAFLLS {
+                regs.insert(base + NAFLL_OFF_CTRL, NAFLL_LOCKED_MASK);
+                regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, 0x3020_04ac);
+            }
+            Self {
+                regs,
+                writes: std::vec::Vec::new(),
+                never_clear: false,
+                mismatch_pwm: false,
+                drift_pwm0: false,
+                bad_pwm0_write: false,
+                fail_temp: false,
+                fail_write: None,
+            }
+        }
+    }
+    impl RegisterIo for StockMock {
+        fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
+            if self.fail_temp && off == THERM_TEMP_C {
+                return Err(NvStatus(0xffff));
+            }
+            Ok(*self.regs.get(&off).unwrap_or(&0))
+        }
+        fn write32(&mut self, off: u32, v: u32) -> Result<(), NvStatus> {
+            self.writes.push((off, v));
+            if self.fail_write == Some(off) {
+                return Err(NvStatus(0xffff));
+            }
+            let stored = if off == VID0_PWM_1 && self.never_clear {
+                v
+            } else if off == VID0_PWM_1 && self.mismatch_pwm {
+                (v & !VID_PWM_TRIGGER & !0x0fff) | 1
+            } else if off == VID0_PWM_1 {
+                v & !VID_PWM_TRIGGER
+            } else {
+                v
+            };
+            self.regs.insert(off, stored);
+            if off == VID0_PWM_0 && self.bad_pwm0_write {
+                self.regs.insert(VID0_PWM_0, P0_VID_PERIOD + 1);
+            }
+            if off == VID0_PWM_1 && self.drift_pwm0 {
+                self.regs.insert(VID0_PWM_0, P0_VID_PERIOD + 1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stock_session_ramps_per_reference_and_restores_raw_controls() {
+        let mut gpu = StockMock::new(80);
+        let raw_req = 0x3020_04ac;
+        let raw_pwm = 0x5500_0050;
+        let mut s = StockP0Session::begin(&mut gpu, (160 << 16) | 92, 204, |_| {}).unwrap();
+        assert_eq!(s.reference_duty(), 92);
+        assert_eq!(s.max_gpc_ndiv(), 204);
+        assert_eq!(s.control_equivalent_uv(), 875_000);
+        let duties: std::vec::Vec<u32> = gpu
+            .writes
+            .iter()
+            .filter(|(o, _)| *o == VID0_PWM_1)
+            .map(|(_, v)| v & 0x0fff)
+            .collect();
+        assert!(duties.windows(2).all(|p| p[1] - p[0] <= STOCK_PWM_STEP));
+        gpu.writes.clear();
+        gpu.regs.insert(THERM_TEMP_C, 82);
+        s.tick(&mut gpu, |_| {}).unwrap();
+        assert!(!gpu
+            .writes
+            .iter()
+            .any(|(o, _)| *o == VID0_PWM_0 || *o == VID0_PWM_1));
+        s.restore(&mut gpu, &mut |_| {}).unwrap();
+        assert_eq!(gpu.regs[&(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)], raw_req);
+        assert_eq!(gpu.regs[&VID0_PWM_1], raw_pwm);
+    }
+
+    #[test]
+    fn stock_session_rejects_pwm_failure_before_clock_raise() {
+        let mut gpu = StockMock::new(80);
+        gpu.never_clear = true;
+        assert_eq!(
+            StockP0Session::begin(&mut gpu, (160 << 16) | 88, 204, |_| {}),
+            Err(StockP0Error::Failed {
+                rollback: StockP0Rollback::Unsafe
+            })
+        );
+        assert_eq!(
+            gpu.writes.len(),
+            2,
+            "in-flight PWM receives no rollback write"
+        );
+        assert_eq!(gpu.writes[0].0, VID0_PWM_0);
+        assert_eq!(gpu.writes[1].0, VID0_PWM_1);
+        assert_eq!(
+            (gpu.regs[&(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4,
+            74
+        );
+        let mut mismatch = StockMock::new(80);
+        mismatch.mismatch_pwm = true;
+        assert!(matches!(
+            StockP0Session::begin(&mut mismatch, (160 << 16) | 88, 204, |_| {}),
+            Err(StockP0Error::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn stock_session_pwm0_drift_is_unsafe_without_followup_commands() {
+        let mut gpu = StockMock::new(80);
+        gpu.drift_pwm0 = true;
+        assert_eq!(
+            StockP0Session::begin(&mut gpu, (160 << 16) | 88, 204, |_| {}),
+            Err(StockP0Error::Failed {
+                rollback: StockP0Rollback::Unsafe
+            })
+        );
+        assert_eq!(gpu.writes.len(), 2);
+        assert_eq!(gpu.writes[0].0, VID0_PWM_0);
+        assert_eq!(gpu.writes[1].0, VID0_PWM_1);
+    }
+
+    #[test]
+    fn stock_session_period_write_readback_failure_stops_before_duty_trigger() {
+        let mut gpu = StockMock::new(80);
+        gpu.bad_pwm0_write = true;
+        assert_eq!(
+            StockP0Session::begin(&mut gpu, (160 << 16) | 88, 204, |_| {}),
+            Err(StockP0Error::Failed {
+                rollback: StockP0Rollback::Unsafe
+            })
+        );
+        assert_eq!(gpu.writes.len(), 1);
+        assert_eq!(gpu.writes[0].0, VID0_PWM_0);
+    }
+
+    #[test]
+    fn firmware_voltage_mode_never_writes_pwm_on_success_tick_or_restore() {
+        let mut gpu = StockMock::new(88);
+        let mut s = StockP0Session::begin_firmware_voltage(&mut gpu, (160 << 16) | 88, 204, |_| {})
+            .unwrap();
+        assert!(!gpu
+            .writes
+            .iter()
+            .any(|(off, _)| *off == VID0_PWM_0 || *off == VID0_PWM_1));
+        gpu.writes.clear();
+        gpu.regs.insert(THERM_TEMP_C, 82);
+        s.tick(&mut gpu, |_| {}).unwrap();
+        assert!(!gpu
+            .writes
+            .iter()
+            .any(|(off, _)| *off == VID0_PWM_0 || *off == VID0_PWM_1));
+        gpu.writes.clear();
+        s.restore(&mut gpu, &mut |_| {}).unwrap();
+        assert!(!gpu
+            .writes
+            .iter()
+            .any(|(off, _)| *off == VID0_PWM_0 || *off == VID0_PWM_1));
+    }
+
+    #[test]
+    fn firmware_voltage_mode_rejects_mismatch_and_never_touches_pwm_on_failure() {
+        let mut mismatch = StockMock::new(80);
+        assert_eq!(
+            StockP0Session::begin_firmware_voltage(&mut mismatch, (160 << 16) | 88, 204, |_| {}),
+            Err(StockP0Error::InvalidReference)
+        );
+        assert!(mismatch.writes.is_empty());
+        let mut rollback = StockMock::new(88);
+        rollback.fail_write = Some(LDIV_0);
+        assert!(matches!(
+            StockP0Session::begin_firmware_voltage(&mut rollback, (160 << 16) | 88, 204, |_| {}),
+            Err(StockP0Error::Failed { .. })
+        ));
+        assert!(!rollback
+            .writes
+            .iter()
+            .any(|(off, _)| *off == VID0_PWM_0 || *off == VID0_PWM_1));
+    }
+
+    #[test]
+    fn stock_session_sensor_fault_latches_conservative_gpc_floor() {
+        let mut gpu = StockMock::new(80);
+        let mut s = StockP0Session::begin(&mut gpu, (160 << 16) | 88, 204, |_| {}).unwrap();
+        gpu.fail_temp = true;
+        assert_eq!(s.tick(&mut gpu, |_| {}), Err(StockP0Error::SensorFailed));
+        assert_eq!(s.max_gpc_ndiv(), 160);
+        assert_eq!(s.cur_gpc_ndiv(), 160);
+    }
+
+    #[test]
+    fn stock_session_boot_override_clear_uses_bounded_active_intermediate_steps() {
+        let mut gpu = StockMock::new(80);
+        for &base in &NAFLLS {
+            *gpu.regs.get_mut(&(base + NAFLL_OFF_SW_FREQ_REQ)).unwrap() &= !NAFLL_SW_OVERRIDE_NDIV;
+        }
+        StockP0Session::begin(&mut gpu, (160 << 16) | 88, 204, |_| {}).unwrap();
+        for &base in &NAFLLS {
+            let mut previous = 74u16;
+            for (_, raw) in gpu
+                .writes
+                .iter()
+                .filter(|(off, _)| *off == base + NAFLL_OFF_SW_FREQ_REQ)
+            {
+                let ndiv = ((raw & NAFLL_NDIV_MASK) >> 4) as u16;
+                assert_eq!(raw & NAFLL_SW_OVERRIDE_NDIV, NAFLL_SW_OVERRIDE_NDIV);
+                assert!(ndiv.abs_diff(previous) <= RAMP_STEP_NDIV);
+                previous = ndiv;
+            }
+        }
+    }
+
+    #[test]
+    fn stock_restore_never_lowers_pwm_when_ldiv_rollback_is_unverified() {
+        let mut gpu = StockMock::new(80);
+        let s = StockP0Session::begin(&mut gpu, (160 << 16) | 88, 204, |_| {}).unwrap();
+        gpu.writes.clear();
+        gpu.fail_write = Some(LDIV_0);
+        assert_eq!(
+            s.restore(&mut gpu, &mut |_| {}),
+            Err(StockP0Error::Write(LDIV_0))
+        );
+        assert!(!gpu.writes.iter().any(|(off, _)| *off == VID0_PWM_1));
     }
 }

@@ -10,7 +10,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 16,
+      "dma_poll_reads": 36,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -40,7 +40,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 16,
+      "dma_poll_reads": 36,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -66,12 +66,6 @@
     }
   ],
   "command": [
-    "sudo",
-    "-n",
-    "-u",
-    "geodd",
-    "-g",
-    "kvm",
     "qemu-system-x86_64",
     "-machine",
     "q35,accel=kvm",
@@ -94,19 +88,19 @@
     "-device",
     "edu,addr=01.0,dma_mask=4294967295",
     "-kernel",
-    "/home/geodd/nvidia-driver-rs/target/vm/vmlinuz",
+    "/work/source/target/vm/vmlinuz",
     "-initrd",
-    "/home/geodd/nvidia-driver-rs/target/vm/initramfs.cpio.gz",
+    "/work/source/target/vm/initramfs.cpio.gz",
     "-append",
-    "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel intel_iommu=on iommu.strict=1",
+    "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel intel_iommu=on iommu.strict=1 iommu.passthrough=0",
     "-device",
     "intel-iommu,intremap=off,caching-mode=on"
   ],
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
-    "target/vm/vmlinuz": "cf1e0253b927894015bc84e39ba3b481a3b034230caf81db2fc4dced3dcf5576",
-    "target/vm/initramfs.cpio.gz": "ecdfb2bfff27ab1d391665bb77b77814e49551f575308a6e18260774e7771688",
-    "target/vm-module/nv_rs_edu_test.ko": "ca429f493ca7b3357248c966269eeee2ae5073810b9b3792034f194a2ea0151a"
+    "target/vm/vmlinuz": "89d6df14a6b6e390d8fecbaf33257cba41f8765b7176842d02e2fc317e84f520",
+    "target/vm/initramfs.cpio.gz": "613b0127fa424cf74ab9176dd5d01988adeb759656fb61ab47e6338091d06bbe",
+    "target/vm-module/nv_rs_edu_test.ko": "0d32cd3769496ac9f50ac694fcc0cb495d7ff6065941e54970cb967cc6edaa88"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

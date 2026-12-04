@@ -46,10 +46,10 @@ nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/
 # CONFIG_DEBUG_INFO kernels still have the Rust frames for kgdb.
 ifeq ($(CONFIG_DEBUG_INFO_BTF),y)
 quiet_cmd_rustcopy = RUSTOBJ $@
-      cmd_rustcopy = $(OBJCOPY) --strip-debug $< $@
+      cmd_rustcopy = $(OBJCOPY) --strip-debug $< $@ $(if $(CONFIG_MITIGATION_RETHUNK),&& $(objtree)/tools/objtool/objtool --rethunk --module --link $@)
 else
 quiet_cmd_rustcopy = RUSTOBJ $@
-      cmd_rustcopy = cp $< $@
+      cmd_rustcopy = cp $< $@ $(if $(CONFIG_MITIGATION_RETHUNK),&& $(objtree)/tools/objtool/objtool --rethunk --module --link $@)
 endif
 targets += nvidia/rust-core.o
 $(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary FORCE

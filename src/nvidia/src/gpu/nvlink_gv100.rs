@@ -931,16 +931,17 @@ pub const CE_PCE_OPT: u32 = 0x0010_4204;
 pub const CE_PCE_PIPELINED_BASE: u32 = 0x0010_4414;
 pub const CE_PCE_PIPELINED_STRIDE: u32 = 0x80;
 
-/// GV100 NVLink PCE-to-LCE auto-config derived from `580.178.04` `_nv039739rm` (`DAT_00f8f4a0`
-/// entry 13, verified against `b3-bar0.txt` and `GV100_CE_CAPS` `presentMask = 0xff`), plus
-/// bonding the otherwise-unassigned 9th physical copy engine (`PCE 8`) onto `LCE 3`:
+/// GV100 NVLink PCE-to-LCE layout observed on every Price-LLM V100 under
+/// NVIDIA 580.173.02 and matching the original `DAT_00f8f4a0` entry 13.
+/// PCE 8 remains unassigned (`0xf`); it is not safe to treat the previously
+/// experimental PCE8 -> LCE3 performance bond as an original-driver mapping.
 /// - PCE 0 -> LCE 2 (PCIe Sysmem Read)
-/// - PCE 1 + PCE 8 -> LCE 3 (2 PCEs bonded so `cudaMemcpyPeerAsync` on LCE 3 saturates NV2 48.5/97 GB/s!)
+/// - PCE 1 -> LCE 3
 /// - PCE 2 + PCE 3 -> LCE 4 (2 PCEs bonded to NVLink P2P LCE 4)
 /// - PCE 4 + PCE 5 -> LCE 5 (2 PCEs bonded to NVLink P2P LCE 5)
 /// - PCE 6 -> LCE 6, PCE 7 -> LCE 7 (NVLink P2P LCEs)
 /// - GRCE 0 shares LCE 4 (`0x4000_0004`), GRCE 1 shares LCE 5 (`0x4000_0005`).
-pub const GV100_NVLINK_PCE2LCE: [u32; 9] = [2, 3, 4, 4, 5, 5, 6, 7, 3];
+pub const GV100_NVLINK_PCE2LCE: [u32; 9] = [2, 3, 4, 4, 5, 5, 6, 7, 0xf];
 pub const GV100_NVLINK_GRCE: [u32; 2] = [CE_GRCE_SHARED | 4, CE_GRCE_SHARED | 5];
 
 /// `NV_FUSE_OPT_NVLINK_DISABLE` (Volta/GV100): bits `[5:0]` disable NVLink links `0..5`.
@@ -1046,6 +1047,23 @@ pub fn select_gv100_pce2lce_topology(
     }
     // Multi-peer SXM2 fallback (e.g. 4-peer or asymmetric 6-link cube).
     &GV100_PCE2LCE_TOPOLOGY_TABLE[4]
+}
+
+/// Selects the PCE2LCE layout before PFIFO and the internal CE3 scrubber are
+/// initialized. A GV100 SXM2 GPU with NVLink enabled must latch the complete
+/// original-driver NVLink layout at that point: later rewriting the mapping
+/// while the scrubber channel is bound can leave a CE without the scrubber
+/// instance block.
+///
+/// The PCIe-only layout remains the correct initial layout when NVLink is
+/// fused off.  This is deliberately separate from topology selection after
+/// peer discovery, which retains the exact discovered topology inputs.
+pub fn initial_gv100_pce2lce_topology(nvlink_fused_off: bool) -> &'static Gv100PceLceTopoEntry {
+    if nvlink_fused_off {
+        &GV100_PCE2LCE_TOPOLOGY_TABLE[0]
+    } else {
+        &GV100_PCE2LCE_TOPOLOGY_TABLE[4]
+    }
 }
 
 /// Programs GV100 CE PCE2LCE / GRCE registers for the selected topology entry and returns
@@ -1247,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn gv100_ce_pce2lce_matches_580_sequence() {
+    fn gv100_ce_pce2lce_matches_measured_580_sequence() {
         struct LogRegs {
             log: [(u32, u32); 32],
             len: usize,
@@ -1285,7 +1303,7 @@ mod tests {
                 (0x10_4054, 5),
                 (0x10_4058, 6),
                 (0x10_405c, 7),
-                (0x10_4060, 3),
+                (0x10_4060, 0xf),
                 (0x10_4034, 0x4000_0004),
                 (0x10_4038, 0x4000_0005),
             ]
@@ -1309,5 +1327,19 @@ mod tests {
         // 6-link SXM2 mesh selects entry 4: expose_ce_mask=0xff.
         let sxm = select_gv100_pce2lce_topology(false, 0, 2, 3);
         assert_eq!(sxm.expose_ce_mask, 0xff);
+    }
+
+    #[test]
+    fn initial_sxm2_layout_matches_measured_stock_before_the_scrubber_can_bind() {
+        let sxm2 = initial_gv100_pce2lce_topology(false);
+        assert_eq!(sxm2.pce2lce, GV100_PCE2LCE_TOPOLOGY_TABLE[4].pce2lce);
+        assert_eq!(sxm2.pce2lce, [2, 3, 4, 4, 5, 5, 6, 7, 0xf]);
+        assert_eq!(sxm2.pce2lce[1], 3);
+        assert_eq!(sxm2.pce2lce[8], 0xf);
+        assert_eq!(sxm2.expose_ce_mask, 0xff);
+
+        let pcie = initial_gv100_pce2lce_topology(true);
+        assert_eq!(pcie.pce2lce, GV100_PCE2LCE_TOPOLOGY_TABLE[0].pce2lce);
+        assert_eq!(pcie.pce2lce[8], 0xf);
     }
 }

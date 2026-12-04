@@ -481,6 +481,10 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Internal GV100 Copy Engine (`0xC3B5`) VRAM scrubber & golden-ctx copier channel.
     pub scrub_ce: ScrubCeState,
+    /// Packed GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map currently latched by
+    /// this live engine.  It prevents a redundant late NVLink rewrite after
+    /// the CE3 scrubber has already bound its instance block.
+    pub ce_pce2lce_key: u64,
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
@@ -551,6 +555,7 @@ impl LiveEngine {
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             scrub_ce: ScrubCeState::empty(),
+            ce_pce2lce_key: u64::MAX,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
@@ -1653,6 +1658,11 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
+        let mut hw_pce_key = 0u64;
+        for i in 0..9u64 {
+            hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
+        }
+        self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
@@ -2474,6 +2484,30 @@ impl LiveEngine {
                     }
                 }
             }
+            // A non-replayable HUB MMU fault or a pending scrubber preempt can
+            // leave CE state live across module teardown.  Reset the CE engines
+            // and clear PFIFO/PBDMA/MMU status before the PMU/ACR teardown path.
+            if (self.rd32(0x10_0e60) & 0x8000_0000) != 0
+                || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0
+            {
+                const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+                    | (1 << 7)
+                    | (1 << 9)
+                    | (1 << 10)
+                    | (1 << 11)
+                    | (1 << 21)
+                    | (1 << 22)
+                    | (1 << 23)
+                    | (1 << 24);
+                let pmc = self.rd32(0x200);
+                self.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
+                let _ = self.rd32(0x200);
+                unsafe { nv_rs_os_busy_us(20) };
+                self.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
+                let _ = self.rd32(0x200);
+                unsafe { nv_rs_os_busy_us(20) };
+            }
+            self.clear_pfifo_pbdma_intrs();
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
             let rl_evt = self.rd32(0x2a00);
             if rl_evt != 0 {
@@ -3981,7 +4015,7 @@ impl LiveEnginePool {
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
     /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs.
     #[inline(never)]
-    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32) {
+    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             eng.nvlink_ready = true;
@@ -4355,7 +4389,41 @@ impl LiveEnginePool {
                     max_links,
                     num_peers as u32,
                 );
-                let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
+                let mut topo_key = 0u64;
+                for i in 0..9usize {
+                    topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
+                }
+                if eng.ce_pce2lce_key != topo_key {
+                    // Never rewrite the map while either an active scrubber or a
+                    // failed retirement can still own CE3.  A successful stop is
+                    // required before reset/reconfiguration; otherwise retain the
+                    // old mapping and fail closed rather than clearing pending work.
+                    let scrub_needs_quiesce = eng.scrub_ce.active || eng.scrub_ce.retire_pending;
+                    let quiesced = !scrub_needs_quiesce || eng.stop_scrub_ce(runlists);
+                    if quiesced {
+                        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+                            | (1 << 7)
+                            | (1 << 9)
+                            | (1 << 10)
+                            | (1 << 11)
+                            | (1 << 21)
+                            | (1 << 22)
+                            | (1 << 23)
+                            | (1 << 24);
+                        let pmc = eng.rd32(0x200);
+                        eng.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
+                        let _ = eng.rd32(0x200);
+                        unsafe { nv_rs_os_busy_us(20) };
+                        eng.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
+                        let _ = eng.rd32(0x200);
+                        unsafe { nv_rs_os_busy_us(20) };
+                        let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
+                        eng.ce_pce2lce_key = topo_key;
+                        if scrub_needs_quiesce {
+                            eng.init_scrub_ce(runlists);
+                        }
+                    }
+                }
             }
         }
     }

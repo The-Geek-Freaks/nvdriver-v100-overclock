@@ -9,6 +9,6 @@ cc -std=c11 -Wall -Wextra -Werror -pthread -c tests/thread-state/ffi.c -o target
 "$RUSTC" --edition=2024 --test tests/thread-state/fixture.rs \
   --extern nv_rs_core=target/thread-state/libnv_rs_core.rlib \
   --extern nv_rs_abi=target/thread-state/libnv_rs_abi.rlib \
-  -L dependency=target/thread-state -C link-arg=target/thread-state/ffi.o -C link-arg=-pthread \
+  -L dependency=target/thread-state -C link-arg=target/thread-state/ffi.o -C link-arg=-pthread -C link-arg=-no-pie \
   -o target/thread-state/fixture
 target/thread-state/fixture --test-threads=1

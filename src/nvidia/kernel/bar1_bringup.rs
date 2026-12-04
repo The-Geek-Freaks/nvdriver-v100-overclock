@@ -669,7 +669,7 @@ pub(crate) fn run_runtime_hold(
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     on_gr_reset: &mut dyn FnMut(&mut LockedGpuRegisters) -> bool,
-    on_tick: &mut dyn FnMut(&mut LockedGpuRegisters),
+    on_tick: &mut dyn FnMut(&mut LockedGpuRegisters) -> bool,
     on_hshub_update: &mut dyn FnMut(&mut LockedGpuRegisters, u32, u32, u32, u32) -> bool,
 ) {
     const BAR2_BASE_RUNTIME: u32 = 0x10_0000;
@@ -747,7 +747,7 @@ pub(crate) fn run_runtime_hold(
                         nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
                     }
                     _ => {
-                        on_tick(io.registers);
+                        if !on_tick(io.registers) { break; }
                     }
                 }
             }

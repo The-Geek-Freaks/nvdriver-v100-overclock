@@ -695,10 +695,9 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     u64 tok = 0;
     bool ok;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
-#ifdef FOLL_LONGTERM
-    /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
+    /* FOLL_LONGTERM is an enum on newer supported kernels, not a feature macro.
+     * Match stock 580.178.04 os-mlock.c for long-lived GPU DMA pins. */
     gup_flags |= FOLL_LONGTERM;
-#endif
 
     if (!count || !token || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;

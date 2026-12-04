@@ -115,9 +115,27 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
     memcpy(out, v100_p0_gpc_ndiv_map, n);
     return n;
 }
+/* Explicit per-card stock PWM references, captured under the original driver.
+ * Decimal value = (raw PWM period << 16) | raw PWM duty. This is a startup-only
+ * verification input; Rust rejects invalid or mismatched references before boost.
+ */
+static char v100_p0_stock_pwm_map[256] = "";
+module_param_string(v100_p0_stock_pwm_map, v100_p0_stock_pwm_map, sizeof(v100_p0_stock_pwm_map), 0444);
+MODULE_PARM_DESC(v100_p0_stock_pwm_map, "Optional startup-only per-BDF verified stock PWM references: BDF=decimal(period<<16|duty); absent/mismatched reference keeps the 1290MHz cap");
+size_t nv_rs_v100_p0_stock_pwm_map_copy(u8 *out, size_t cap)
+{
+    size_t n;
+    if (!out || !cap)
+        return 0;
+    n = strnlen(v100_p0_stock_pwm_map, sizeof(v100_p0_stock_pwm_map));
+    if (n > cap)
+        n = cap;
+    memcpy(out, v100_p0_stock_pwm_map, n);
+    return n;
+}
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
-MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
+MODULE_PARM_DESC(v100_p0_volt_uv, "Explicit GV100/V100 PMU VOLT LOGIC target in uV (0=disabled unless stock PWM reference is configured; nonzero clamped to [800000, 1050000] uV)");
 u32 nv_rs_v100_p0_volt_uv(void) {
     if (v100_p0_volt_uv == 0)
         return 0;
