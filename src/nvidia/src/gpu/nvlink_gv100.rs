@@ -931,7 +931,7 @@ pub const CE_PCE_OPT: u32 = 0x0010_4204;
 pub const CE_PCE_PIPELINED_BASE: u32 = 0x0010_4414;
 pub const CE_PCE_PIPELINED_STRIDE: u32 = 0x80;
 
-/// GV100 NVLink PCE-to-LCE layout observed on every Price-LLM V100 under
+/// GV100 NVLink PCE-to-LCE layout observed on all eight V100 of the test host under
 /// NVIDIA 580.173.02 and matching the original `DAT_00f8f4a0` entry 13.
 /// PCE 8 remains unassigned (`0xf`); it is not safe to treat the previously
 /// experimental PCE8 -> LCE3 performance bond as an original-driver mapping.
