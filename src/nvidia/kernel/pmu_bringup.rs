@@ -86,6 +86,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_v100_hbm_ndiv() -> u32;
+    fn nv_rs_v100_hbm_max_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_log(from_khz: u32, to_khz: u32, from_ndiv: u32, to_ndiv: u32, lock_us: u32);
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
@@ -3483,6 +3484,8 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn effective_v100_hbm_ndiv(pci: *mut c_void) -> u8 {
+    use nv_rs_core::gpu::hbm_clock::bounded_hbm_ndiv;
+    let ceiling = unsafe { nv_rs_v100_hbm_max_ndiv() };
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
@@ -3494,10 +3497,10 @@ fn effective_v100_hbm_ndiv(pci: *mut c_void) -> u8 {
         if let Some(val) = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
             bytes, dom, bus, dev, func,
         ) {
-            return val.min(255) as u8;
+            return bounded_hbm_ndiv(val, ceiling);
         }
     }
-    unsafe { nv_rs_v100_hbm_ndiv() }.min(255) as u8
+    bounded_hbm_ndiv(unsafe { nv_rs_v100_hbm_ndiv() }, ceiling)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

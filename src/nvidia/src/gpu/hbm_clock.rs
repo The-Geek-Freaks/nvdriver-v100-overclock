@@ -42,8 +42,21 @@ pub const MIN_STOCK_NDIV: u8 = 60;
 pub const DEFAULT_TARGET_NDIV: u8 = 78;
 /// Sprint target NDIV (`80` = 1080.0 MHz, +23% bandwidth).
 pub const SPRINT_TARGET_NDIV: u8 = 80;
-/// Hard safety ceiling (`82` = 1107.0 MHz, V100S factory spec).
+/// Default ceiling (`82` = 1107.0 MHz, V100S factory spec).
 pub const MAX_SAFE_NDIV: u8 = 82;
+/// Highest NDIV the PLL is ever programmed to (`85` = 1147.5 MHz). Everything
+/// above [`MAX_SAFE_NDIV`] is past the V100S factory clock and needs the
+/// operator's explicit ceiling, see [`bounded_hbm_ndiv`].
+pub const MAX_OPT_IN_NDIV: u8 = 85;
+
+/// The NDIV a request resolves to under the operator's ceiling. `0` stays `0`
+/// (leave the card at its own clock). The ceiling can only raise the default:
+/// below [`MAX_SAFE_NDIV`] it counts as that, above [`MAX_OPT_IN_NDIV`] as that.
+#[inline]
+pub fn bounded_hbm_ndiv(requested: u32, ceiling: u32) -> u8 {
+    let ceiling = ceiling.clamp(MAX_SAFE_NDIV as u32, MAX_OPT_IN_NDIV as u32);
+    requested.min(ceiling) as u8
+}
 
 const LOCK_POLL_US: u32 = 20;
 const LOCK_TIMEOUT_POLLS: u32 = 25_000; // 500 ms
@@ -217,7 +230,8 @@ fn program_coeff(
 /// Attempts to raise a GV100 card's HBM2 clock to `target_ndiv` (default `78` = 1053 MHz).
 ///
 /// - Returns `Skipped` if `target_ndiv == 0` or the card is not a GV100.
-/// - Clamps `target_ndiv` to `MAX_SAFE_NDIV` (`82` = 1107 MHz).
+/// - Clamps `target_ndiv` to `MAX_OPT_IN_NDIV`; the caller applies the
+///   operator's ceiling first ([`bounded_hbm_ndiv`], `82` = 1107 MHz by default).
 /// - Never lowers a card already at or above `target_ndiv`.
 /// - Automatically rolls back to `from` if lock or readback fails.
 pub fn unlock_gv100_hbm(
@@ -228,14 +242,14 @@ pub fn unlock_gv100_hbm(
     if target_ndiv == 0 || !check_canary(io) {
         return HbmUnlockStatus::Skipped;
     }
-    let target = target_ndiv.min(MAX_SAFE_NDIV);
+    let target = target_ndiv.min(MAX_OPT_IN_NDIV);
     let Some(from) = survey_gv100_hbm(io) else {
         return HbmUnlockStatus::FailedRolledBack;
     };
     if from.mdiv() != STOCK_MDIV
         || from.pldiv() != STOCK_PLDIV
         || from.ndiv() < MIN_STOCK_NDIV
-        || from.ndiv() > MAX_SAFE_NDIV
+        || from.ndiv() > MAX_OPT_IN_NDIV
     {
         return HbmUnlockStatus::Skipped;
     }
@@ -261,7 +275,7 @@ pub fn restore_gv100_hbm(
     program_coeff(io, original, delay_us).is_some()
 }
 
-/// Programs GV100 HBM2 PLL to `target_ndiv` in `[MIN_STOCK_NDIV, MAX_SAFE_NDIV]`
+/// Programs GV100 HBM2 PLL to `target_ndiv` in `[MIN_STOCK_NDIV, MAX_OPT_IN_NDIV]`
 /// (supporting both upward unlock and downward stability backoff / live sysfs step-down).
 pub fn set_gv100_hbm_ndiv(
     io: &mut impl RegisterIo,
@@ -271,14 +285,14 @@ pub fn set_gv100_hbm_ndiv(
     if target_ndiv == 0 {
         return HbmUnlockStatus::Skipped;
     }
-    let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
+    let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_OPT_IN_NDIV);
     let Some(from) = survey_gv100_hbm(io) else {
         return HbmUnlockStatus::FailedRolledBack;
     };
     if from.mdiv() != STOCK_MDIV
         || from.pldiv() != STOCK_PLDIV
         || from.ndiv() < MIN_STOCK_NDIV
-        || from.ndiv() > MAX_SAFE_NDIV
+        || from.ndiv() > MAX_OPT_IN_NDIV
     {
         return HbmUnlockStatus::Skipped;
     }
@@ -361,7 +375,7 @@ impl HbmAutoBackoff {
         let target = if requested_ndiv == 0 {
             STOCK_V100_NDIV
         } else {
-            requested_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV)
+            requested_ndiv.clamp(MIN_STOCK_NDIV, MAX_OPT_IN_NDIV)
         };
         self.ceiling_ndiv = target;
         if target != self.active_ndiv {
@@ -942,6 +956,30 @@ mod tests {
             set_gv100_hbm_ndiv(&mut gpu, 65, |_| {}),
             HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 67 && to.ndiv() == 65
         ));
+    }
+
+    #[test]
+    fn hbm_ceiling_is_82_unless_the_operator_raises_it() {
+        assert_eq!(bounded_hbm_ndiv(82, 82), 82);
+        assert_eq!(bounded_hbm_ndiv(83, 82), 82);
+        assert_eq!(bounded_hbm_ndiv(83, 0), 82);
+        assert_eq!(bounded_hbm_ndiv(83, 83), 83);
+        assert_eq!(bounded_hbm_ndiv(78, 85), 78);
+        assert_eq!(bounded_hbm_ndiv(255, 255), MAX_OPT_IN_NDIV);
+        assert_eq!(bounded_hbm_ndiv(0, 85), 0);
+
+        // Above the default the PLL is programmed as asked, the session steps
+        // back onto the ladder at 82 on instability, and 0 restores the baseline.
+        let mut gpu = MockGv100::new(65);
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 83, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 83));
+        assert_eq!(sess.current_khz, 1_120_500);
+        let down = sess.on_instability(&mut gpu, |_| {});
+        assert!(matches!(down, Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 82));
+        let up = sess.on_user_request(&mut gpu, 200, |_| {});
+        assert!(matches!(up, Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 85));
+        let back = sess.on_user_request(&mut gpu, 0, |_| {});
+        assert!(matches!(back, Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 65));
     }
 
     #[test]

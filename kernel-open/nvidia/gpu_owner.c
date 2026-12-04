@@ -76,6 +76,10 @@ static unsigned int v100_hbm_ndiv = 82;
 module_param(v100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 0=stock 877.5MHz)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+static unsigned int v100_hbm_max_ndiv = 82;
+module_param(v100_hbm_max_ndiv, uint, 0644);
+MODULE_PARM_DESC(v100_hbm_max_ndiv, "Upper bound for v100_hbm_ndiv and v100_hbm_ndiv_map (13.5 MHz per step; default 82=1107 MHz, the V100S factory clock; up to 85=1147.5 MHz as an explicit choice beyond it). Past 82 the margin is each card's own: watch the ECC counters, the driver steps back to 82 on its own instability signals");
+u32 nv_rs_v100_hbm_max_ndiv(void) { return READ_ONCE(v100_hbm_max_ndiv); }
 static char v100_hbm_ndiv_map[256] = "";
 module_param_string(v100_hbm_ndiv_map, v100_hbm_ndiv_map, sizeof(v100_hbm_ndiv_map), 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv_map, "Optional per-PCI-BDF GV100 HBM2 NDIV overrides, e.g. '0000:81:00.0=67,82:00.0=82' (runtime-writable via sysfs)");
