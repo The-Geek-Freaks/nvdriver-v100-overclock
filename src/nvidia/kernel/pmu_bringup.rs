@@ -4139,8 +4139,10 @@ fn stock_vf_change(
     }
     let len = stock::controller_request(field!(io, vfe_rpc_buf), true).ok_or(bad)?;
     stock_vf_command(io, len, 0x2e4)?;
-    let len = stock::notify_request(field!(io, vfe_rpc_buf), change).ok_or(bad)?;
-    stock_vf_command(io, len, 0x2e5)?;
+    // The original then posts PERF function 0xa (`stock::notify_request`) in
+    // its callback form (request flags 3). The transport does not reproduce
+    // that form and refuses it before anything is sent; rail and clocks are
+    // already in place at this point (observed on silicon), so it is left out.
     // What the board shows afterwards: the rail from the PWM duty and the GPC
     // NAFLL divider the PMU programmed (DEBUG2 bits 16:8).
     unsafe {
