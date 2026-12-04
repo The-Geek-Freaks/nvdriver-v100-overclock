@@ -597,9 +597,36 @@ static struct miscdevice nv_rs_uvm_device = {
     .mode = 0666,
 };
 
+/* A char major named nvidia-uvm, as the original registers it: tools find the
+ * number in /proc/devices and expect /dev/nvidia-uvm at minor 0. */
+static int nv_rs_uvm_frontend_major;
+static int nv_rs_uvm_frontend_open(struct inode *inode, struct file *file)
+{
+    const struct file_operations *fops;
+
+    if (iminor(inode) != 0)
+        return -ENODEV;
+    fops = fops_get(nv_rs_uvm_device.fops);
+    if (!fops)
+        return -ENODEV;
+    replace_fops(file, fops);
+    file->private_data = &nv_rs_uvm_device;
+    return fops->open ? fops->open(inode, file) : 0;
+}
+static const struct file_operations nv_rs_uvm_frontend_operations = {
+    .owner = THIS_MODULE,
+    .open = nv_rs_uvm_frontend_open,
+};
+
 int nv_rs_uvm_node_init(void)
 {
-    return misc_register(&nv_rs_uvm_device);
+    int result = misc_register(&nv_rs_uvm_device);
+
+    if (result)
+        return result;
+    result = register_chrdev(0, "nvidia-uvm", &nv_rs_uvm_frontend_operations);
+    nv_rs_uvm_frontend_major = result > 0 ? result : 0;
+    return 0;
 }
 
 static void nv_rs_uvm_drain_cpu_dma_ht(void)
@@ -628,6 +655,10 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
 void nv_rs_uvm_node_exit(void)
 {
     nv_rs_uvm_fault_poll_stop();
+    if (nv_rs_uvm_frontend_major) {
+        unregister_chrdev(nv_rs_uvm_frontend_major, "nvidia-uvm");
+        nv_rs_uvm_frontend_major = 0;
+    }
     misc_deregister(&nv_rs_uvm_device);
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();

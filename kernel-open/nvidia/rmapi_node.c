@@ -1776,6 +1776,42 @@ static struct miscdevice nv_rs_rmapi_device = {
     .fops = &nv_rs_rmapi_operations, .mode = 0666,
 };
 
+/* Front-end with the original driver's device numbers: major 195, minor 255 for
+ * the control node and minor N for GPU N. The NVIDIA container runtime and NVML
+ * only accept /dev/nvidiactl and /dev/nvidia<N> with these numbers. An open is
+ * handed to the misc node of the same function, the way misc_open() does it.
+ * Registration fails harmlessly while the original driver holds the major. */
+#define NV_RS_FRONTEND_MAJOR 195
+#define NV_RS_FRONTEND_CTL_MINOR 255
+static bool nv_rs_frontend_registered;
+static int nv_rs_frontend_open(struct inode *inode, struct file *file)
+{
+    unsigned int minor = iminor(inode);
+    struct miscdevice *target = NULL;
+    const struct file_operations *fops;
+
+    if (minor == NV_RS_FRONTEND_CTL_MINOR) {
+        target = &nv_rs_rmapi_device;
+    } else if (minor < NV_RS_RMAPI_MAX_GPUS) {
+        mutex_lock(&nv_rs_rmapi_lock);
+        if (nv_rs_rmapi_gpu_nodes[minor].live)
+            target = &nv_rs_rmapi_gpu_nodes[minor].misc;
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    if (!target)
+        return -ENODEV;
+    fops = fops_get(target->fops);
+    if (!fops)
+        return -ENODEV;
+    replace_fops(file, fops);
+    file->private_data = target;
+    return fops->open ? fops->open(inode, file) : 0;
+}
+static const struct file_operations nv_rs_frontend_operations = {
+    .owner = THIS_MODULE,
+    .open = nv_rs_frontend_open,
+};
+
 /* Lists the GPU on the control node and creates its device node
  * /dev/nvidia-rs-rmapi-gpu<minor>. Returns the minor number or a negative errno. */
 int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
@@ -2090,6 +2126,11 @@ int nv_rs_rmapi_node_init(void)
         kvfree(state);
     } else {
         nv_rs_proc_init();
+        if (register_chrdev(NV_RS_FRONTEND_MAJOR, "nvidia-frontend", &nv_rs_frontend_operations) == 0)
+            nv_rs_frontend_registered = true;
+        else
+            pr_info("nvidia_rs: char major %d is taken; /dev/nvidia* keep needing bind mounts\n",
+                    NV_RS_FRONTEND_MAJOR);
     }
     return result;
 }
@@ -2118,6 +2159,10 @@ void nv_rs_rmapi_node_exit(void)
                 nv_rs_rmapi_gpu_nodes[gpu].release = NULL;
             }
         }
+    }
+    if (nv_rs_frontend_registered) {
+        unregister_chrdev(NV_RS_FRONTEND_MAJOR, "nvidia-frontend");
+        nv_rs_frontend_registered = false;
     }
     nv_rs_proc_exit();
     misc_deregister(&nv_rs_rmapi_device);
