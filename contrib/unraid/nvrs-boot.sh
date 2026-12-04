@@ -41,12 +41,15 @@ nodes_off() {
     rm -f /dev/nvidiactl /dev/nvidia[0-9]* /dev/nvidia-uvm /dev/nvidia-uvm-tools
 }
 
+# The original registers a PCI driver; the placeholder of the same name does not.
+original_loaded() { [ -e /sys/module/nvidia/drivers/pci:nvidia ]; }
+
 original() {
     echo "FALLBACK after $((SECONDS - started)) s: $*"
     nodes_off
-    for m in nvidia_uvm nvidia; do
-        [ -d /sys/module/$m ] && [ ! -d /sys/module/$m/parameters ] && rmmod $m
-    done
+    if ! original_loaded; then
+        for m in nvidia_uvm nvidia; do [ -d /sys/module/$m ] && rmmod $m; done
+    fi
     if [ -d /sys/module/nvidia_rs ]; then
         for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do
             [ -e "$d" ] && printf %s "${d##*/}" > /sys/bus/pci/drivers/nvidia_rs/unbind
@@ -71,7 +74,7 @@ original() {
 if [ $(($(cat /proc/sys/kernel/tainted) & 128)) -ne 0 ]; then echo "kernel has oopsed: not touching the driver"; exit 0; fi
 if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "blocked NVIDIA task: not touching the driver"; exit 0; fi
 # The swap was only ever run on cards the original driver had brought up first.
-[ -d /sys/module/nvidia/parameters ] || { echo "original driver is not loaded: nothing to replace"; exit 0; }
+original_loaded || { echo "original driver is not loaded: nothing to replace"; exit 0; }
 seen=$(timeout 120 nvidia-smi -L 2>/dev/null | grep -c '^GPU')
 [ "$seen" = "$GPUS" ] || { echo "original driver sees $seen of $GPUS GPUs: it stays"; exit 0; }
 for p in /proc/[0-9]*; do
