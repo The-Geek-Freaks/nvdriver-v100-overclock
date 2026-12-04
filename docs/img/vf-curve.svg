@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="Line chart of rail voltage against core clock: 1286 MHz 746.88 mV, 1421 MHz 803.12 mV, 1526 MHz 856.25 mV, 1587 MHz 890.62 mV, 1646 MHz 937.50 mV, 1708 MHz 1003.12 mV, 1722 MHz 1053.12 mV, 1731 MHz 1062.50 mV" font-family='system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif'>
+<style>
+  .surface { fill: #ffffff; }
+  .ink { fill: #191919; }
+  .ink2 { fill: #666666; }
+  .grid { stroke: #e7e7e7; }
+  .axis { stroke: #c2c2c2; }
+  .fork { fill: #257de0; }
+  .stock { fill: #f47230; }
+  .forkline { stroke: #257de0; }
+  .band { fill: #257de0; fill-opacity: 0.08; }
+  .ring { stroke: #ffffff; }
+  .limit { stroke: #666666; }
+  @media (prefers-color-scheme: dark) {
+    .surface { fill: #191919; }
+    .ink { fill: #efefef; }
+    .ink2 { fill: #9c9c9c; }
+    .grid { stroke: #303030; }
+    .axis { stroke: #474747; }
+    .fork { fill: #338ced; }
+    .stock { fill: #e76624; }
+    .forkline { stroke: #338ced; }
+    .band { fill: #338ced; fill-opacity: 0.12; }
+    .ring { stroke: #191919; }
+    .limit { stroke: #9c9c9c; }
+  }
+</style>
+<rect class="surface" width="880" height="430" rx="12"/>
+<text x="28" y="40" class="ink" font-size="20" font-weight="600" text-anchor="start">Voltage follows the card's own curve</text>
+<text x="28" y="64" class="ink2" font-size="13" font-weight="400" text-anchor="start">Rail voltage the PMU firmware chose under load. Line: median of eight V100. Band: all eight cards.</text>
+<polygon class="band" points="127.9,333.5 322.5,299.0 473.9,264.5 561.8,241.5 646.8,214.7 736.2,168.7 756.4,141.8 769.4,141.8 769.4,172.5 756.4,187.8 736.2,203.2 646.8,237.7 561.8,264.5 473.9,283.7 322.5,314.3 127.9,348.8"/>
+<line class="grid" x1="76" y1="368.0" x2="840" y2="368.0" stroke-width="1"/>
+<text x="66" y="372.0" class="ink2" font-size="12" font-weight="400" text-anchor="end">700</text>
+<line class="grid" x1="76" y1="306.7" x2="840" y2="306.7" stroke-width="1"/>
+<text x="66" y="310.66666666666663" class="ink2" font-size="12" font-weight="400" text-anchor="end">800</text>
+<line class="grid" x1="76" y1="245.3" x2="840" y2="245.3" stroke-width="1"/>
+<text x="66" y="249.33333333333334" class="ink2" font-size="12" font-weight="400" text-anchor="end">900</text>
+<line class="grid" x1="76" y1="184.0" x2="840" y2="184.0" stroke-width="1"/>
+<text x="66" y="188.0" class="ink2" font-size="12" font-weight="400" text-anchor="end">1000</text>
+<line class="grid" x1="76" y1="122.7" x2="840" y2="122.7" stroke-width="1"/>
+<text x="66" y="126.66666666666669" class="ink2" font-size="12" font-weight="400" text-anchor="end">1100</text>
+<text x="148.0754716981132" y="388" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1300</text>
+<text x="292.2264150943396" y="388" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1400</text>
+<text x="436.37735849056605" y="388" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1500</text>
+<text x="580.5283018867924" y="388" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1600</text>
+<text x="724.6792452830189" y="388" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1700</text>
+<line class="axis" x1="76" y1="368" x2="840" y2="368" stroke-width="1"/>
+<text x="458.0" y="414" class="ink2" font-size="12" font-weight="400" text-anchor="middle">core clock (MHz)</text>
+<text x="66" y="80" class="ink2" font-size="12" font-weight="400" text-anchor="end">mV</text>
+<line class="limit" x1="479.6" y1="92" x2="479.6" y2="368" stroke-width="1"/>
+<text x="469.62264150943395" y="193.2" class="ink2" font-size="12" font-weight="400" text-anchor="end">The NVIDIA driver stops here</text>
+<text x="469.62264150943395" y="211.2" class="ink" font-size="13" font-weight="600" text-anchor="end">1530 MHz</text>
+<text x="489.62264150943395" y="356" class="ink2" font-size="12" font-weight="400" text-anchor="start">opened by this fork</text>
+<line class="limit" x1="76" y1="141.8" x2="840" y2="141.8" stroke-width="1"/>
+<text x="84" y="133.83333333333334" class="ink2" font-size="12" font-weight="400" text-anchor="start">NVIDIA's own voltage ceiling in the PMU, 1068.75 mV. The fork never goes above it.</text>
+<path class="forkline" d="M127.9 339.2 L322.5 304.8 L473.9 272.2 L561.8 251.1 L646.8 222.3 L736.2 182.1 L756.4 151.4 L769.4 145.7" fill="none" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle class="fork ring" cx="127.9" cy="339.2" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="322.5" cy="304.8" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="473.9" cy="272.2" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="561.8" cy="251.1" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="646.8" cy="222.3" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="736.2" cy="182.1" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="756.4" cy="151.4" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="769.4" cy="145.7" r="5" stroke-width="2"/>
+<text x="137.8943396226415" y="359.25" class="ink" font-size="13" font-weight="600" text-anchor="start">1286 MHz at 747 mV</text>
+<text x="725.3660377358491" y="159.66666666666666" class="ink" font-size="13" font-weight="600" text-anchor="end">1731 MHz at 1063 mV</text>
+</svg>

@@ -1,0 +1,23 @@
+# Settings for nvrs-boot.sh; install as /boot/config/nvdriver/nvrs.conf.
+# The file is sourced by bash.
+
+# Kernel release nvidia_rs.ko was built for. Any other kernel boots the original driver.
+KREL=6.18.38-Unraid
+
+# Number of GPUs that must come up.
+GPUS=8
+
+# Every GPU must report at least this core clock after the swap (optional).
+# Just under the target, so that a card whose PMU control did not start
+# (it would sit at 1290 MHz) sends the server back to the original driver.
+MIN_GPC_MHZ=1500
+
+# Run once the original driver is back after a failed swap (optional):
+# whatever sets its clocks and power limits on this server.
+#FALLBACK_CMD="nvidia-smi -pm 1"
+
+# Parameters of nvidia_rs.ko. driver_version is the version of the NVIDIA
+# userspace libraries on the server. The clocks below are the original's own
+# maximum for a V100 (1530 MHz core) and the V100S factory memory clock
+# (1107 MHz); see docs/GV100_PMU_VF.md before going past them.
+MODULE_ARGS="pci_target=* runtime_engines=1 driver_version=580.173.02 v100_p0_gpc_max_ndiv=204 v100_p0_gpc_ndiv=204 v100_hbm_ndiv=82"

@@ -1,0 +1,160 @@
+# Benchmark runs
+
+Everything measured for this fork on 3 and 4 December 2026, on one machine:
+eight Tesla V100-SXM2-32GB (VBIOS 88.00.80.00.01) in a Supermicro
+SYS-4029GP-TVRT, kernel 6.18.38, NVIDIA userspace 580.173.02.
+
+The workload is one LLM service spanning all eight cards (DeepSeek V4.1 Flash,
+3-bit GGUF, tensor-parallel 4 x pipeline-parallel 2, speculative decoding with
+a draft model, a vLLM build tuned for the V100). It was the same container
+image for every run; only the kernel driver and the clocks changed.
+
+## Standard benchmark
+
+Six streamed chat requests one after another: three prompts (a German essay, a
+Python task, a planning task), two rounds, reasoning effort high, temperature
+1, 1024 completion tokens each. The speed of a request is its completion
+tokens per second after the first token; a run reports the mean and the median
+of the six.
+
+### Means of the runs that count
+
+| Driver | Core / HBM2 clock (MHz) | Mean tok/s | vs. NVIDIA | Runs |
+|---|---|---:|---:|---:|
+| NVIDIA 580.173.02 | 1530 / 877.5 | 59.3 |  | 3 |
+| nvidia_rs (this fork) | 1530 / 877.5 | 57.2 | -3 % | 2 |
+| nvidia_rs (this fork) | 1530 / 1053 | 61.9 | +4 % | 1 |
+| nvidia_rs (this fork) | 1590 / 999 | 61.9 | +4 % | 1 |
+| nvidia_rs (this fork) | 1590 / 1053 | 63.3 | +7 % | 1 |
+| nvidia_rs (this fork) | 1650 / 1053 | 65.1 | +10 % | 1 |
+| nvidia_rs (this fork) | 1710 / 1053 | 66.2 | +12 % | 1 |
+| nvidia_rs (this fork) | 1710 / 1107 | 65.6 | +11 % | 5 |
+| nvidia_rs (this fork) | 1740 / 1080 | 67.6 | +14 % | 1 |
+| nvidia_rs (this fork) | 1740 / 1107 | 67.1 | +13 % | 11 |
+| nvidia_rs (this fork) | 1740 / 1120.5 | 65.3 | +10 % | 5 |
+
+1740 MHz is the target at the top of the PMU's curve; the cards hold 1716 to
+1740 MHz there. 1740 / 1120.5 later failed with uncorrectable ECC errors on one
+card and is not a usable point.
+
+### Every run
+
+The six numbers are the requests in order (German, Python, planning, twice).
+
+| Time | Driver | Core / HBM2 clock (MHz) | Mean | Median | Requests (tok/s) | Note |
+|---|---|---|---:|---:|---|---|
+| 12-03 14:13 | NVIDIA | 1530 / 877.5 | 59.17 | 62.00 | 50 61 68 49 63 64 |  |
+| 12-04 12:52 | NVIDIA | 1530 / 877.5 | 59.35 | 61.64 | 47 62 62 51 65 70 |  |
+| 12-04 13:19 | NVIDIA | 1530 / 877.5 | 59.30 | 62.35 | 48 60 65 51 64 67 |  |
+| 12-04 14:42 | nvidia_rs | 1530 / 877.5 | 58.20 | 60.10 | 46 58 67 50 62 66 | warm-up |
+| 12-04 14:44 | nvidia_rs | 1530 / 945 | 61.66 | 62.16 | 53 62 69 55 62 68 | warm-up |
+| 12-04 14:46 | nvidia_rs | 1530 / 999 | 61.67 | 63.55 | 54 63 69 53 64 66 | warm-up |
+| 12-04 14:48 | nvidia_rs | 1530 / 1053 | 61.86 | 64.26 | 53 63 68 54 65 68 |  |
+| 12-04 14:50 | nvidia_rs | 1590 / 1053 | 63.29 | 65.11 | 53 66 70 56 64 70 |  |
+| 12-04 14:52 | nvidia_rs | 1650 / 1053 | 65.07 | 67.26 | 55 67 73 56 67 71 |  |
+| 12-04 14:54 | nvidia_rs | 1590 / 999 | 61.91 | 65.42 | 52 64 69 51 66 69 |  |
+| 12-04 14:56 | nvidia_rs | 1710 / 1053 | 66.25 | 69.00 | 55 69 74 58 69 73 |  |
+| 12-04 14:58 | nvidia_rs | 1710 / 1107 | 67.30 | 69.99 | 55 69 78 55 71 76 |  |
+| 12-04 15:00 | nvidia_rs | 1710 / 1107 | 66.90 | 68.11 | 57 68 75 58 68 74 |  |
+| 12-04 15:02 | nvidia_rs | 1740 / 1080 | 67.56 | 70.72 | 60 71 76 56 70 72 |  |
+| 12-04 15:25 | nvidia_rs | 1710 / 1107 | 61.63 | 65.85 | 48 65 69 52 67 69 | warm-up |
+| 12-04 15:27 | nvidia_rs | 1710 / 1107 | 64.17 | 66.04 | 56 66 71 54 66 72 | warm-up |
+| 12-04 15:28 | nvidia_rs | 1710 / 1107 | 65.90 | 68.72 | 57 69 71 58 69 72 | warm-up |
+| 12-04 15:31 | nvidia_rs | 1710 / 1107 | 64.10 | 67.50 | 54 67 71 53 68 72 |  |
+| 12-04 15:32 | nvidia_rs | 1740 / 1107 | 67.02 | 69.53 | 60 69 73 59 72 70 |  |
+| 12-04 15:34 | nvidia_rs | 1740 / 1120.5 | 64.96 | 67.27 | 57 65 75 54 70 69 |  |
+| 12-04 15:36 | nvidia_rs | 1740 / 1120.5 | 66.72 | 69.50 | 55 69 73 60 70 73 |  |
+| 12-04 15:38 | nvidia_rs | 1710 / 1107 | 65.70 | 67.67 | 59 69 70 57 66 72 |  |
+| 12-04 15:40 | nvidia_rs | 1740 / 1120.5 | 64.17 | 68.08 | 54 68 74 53 68 68 |  |
+| 12-04 15:42 | nvidia_rs | 1740 / 1107 | 65.55 | 68.76 | 54 69 71 56 69 75 |  |
+| 12-04 15:44 | nvidia_rs | 1740 / 1120.5 | 64.92 | 66.94 | 55 67 72 54 67 74 |  |
+| 12-04 15:46 | nvidia_rs | 1710 / 1107 | 63.91 | 66.65 | 55 66 71 53 67 71 |  |
+| 12-04 15:47 | nvidia_rs | 1740 / 1120.5 | 65.59 | 69.12 | 57 69 71 54 69 73 |  |
+| 12-04 16:23 | nvidia_rs | 1530 / 877.5 | 58.12 | 61.23 | 49 60 62 51 62 64 |  |
+| 12-04 16:25 | nvidia_rs | 1530 / 877.5 | 56.39 | 58.90 | 46 56 64 48 61 62 |  |
+| 12-04 16:56 | nvidia_rs | 1740 / 1107 | 65.01 | 67.69 | 50 65 74 57 70 73 | warm-up |
+| 12-04 16:57 | nvidia_rs | 1740 / 1107 | 67.40 | 67.63 | 58 70 78 58 65 75 | warm-up |
+| 12-04 16:59 | nvidia_rs | 1740 / 1107 | 65.10 | 67.96 | 59 71 69 54 67 71 | warm-up |
+| 12-04 17:01 | nvidia_rs | 1740 / 1107 | 66.88 | 69.06 | 57 70 74 58 68 74 |  |
+| 12-04 17:02 | nvidia_rs | 1740 / 1107 | 68.11 | 70.35 | 59 69 75 59 71 75 |  |
+| 12-04 17:04 | nvidia_rs | 1740 / 1107 | 67.61 | 69.83 | 61 70 74 56 69 75 |  |
+| 12-04 17:06 | nvidia_rs | 1740 / 1107 | 66.77 | 70.30 | 55 69 76 56 72 72 |  |
+| 12-04 17:07 | nvidia_rs | 1740 / 1107 | 67.31 | 71.43 | 58 71 75 56 72 73 |  |
+| 12-04 17:09 | nvidia_rs | 1740 / 1107 | 67.09 | 68.83 | 58 66 74 57 71 76 |  |
+| 12-04 17:11 | nvidia_rs | 1740 / 1107 | 67.00 | 70.81 | 57 71 74 55 71 75 |  |
+| 12-04 17:12 | nvidia_rs | 1740 / 1107 | 67.12 | 69.56 | 56 73 77 55 66 75 |  |
+| 12-04 17:14 | nvidia_rs | 1740 / 1107 | 67.16 | 70.23 | 61 70 76 53 70 73 |  |
+
+The first three runs after a model load are slower (61.6, 64.2, 65.9 tok/s at
+the same clocks on 4 December) and are marked `warm-up`. They are not in the
+means. The first fork series on 4 December changed the clock from run to run
+while the service was still warming up, so its first runs are marked too.
+
+## Repeatable probe
+
+The standard benchmark samples at temperature 1, so two runs at the same
+clocks differ by up to 3 tok/s. For the clock sweep the same service was
+driven with three fixed prompts at temperature 0, 768 tokens each, two
+rounds (six requests). Runs at the same clocks still differ by 1 to 3 tok/s,
+so a single point on these curves is no more precise than that; the trend
+over the whole range is. During each run a thread read, once per second and for each card, the
+core clock divider the card really held, its rail voltage and its die
+temperature from BAR0, and the server's own power meter. The numbers below
+are from the second half of each run, when the cards are warm. The absolute
+tok/s of this probe and of the standard benchmark are not comparable.
+
+### Core clock, HBM2 at 1107 MHz
+
+| Target | Clock held (mean of 8) | Slowest card | tok/s | Server power | Warmest card | Rail, lowest to highest card |
+|---|---:|---:|---:|---:|---:|---|
+| 1290 MHz | 1286 MHz | 1284 MHz | 55.7 | 1216 W | 49 °C | 731 to 756 mV |
+| 1425 MHz | 1421 MHz | 1416 MHz | 59.2 | 1352 W | 51 °C | 788 to 813 mV |
+| 1530 MHz | 1526 MHz | 1524 MHz | 61.1 | 1460 W | 52 °C | 838 to 869 mV |
+| 1590 MHz | 1587 MHz | 1583 MHz | 61.1 | 1554 W | 54 °C | 869 to 906 mV |
+| 1650 MHz | 1646 MHz | 1644 MHz | 63.3 | 1681 W | 56 °C | 913 to 950 mV |
+| 1710 MHz | 1708 MHz | 1705 MHz | 63.7 | 1900 W | 58 °C | 969 to 1025 mV |
+| 1732.5 MHz | 1722 MHz | 1714 MHz | 65.3 | 1986 W | 62 °C | 994 to 1069 mV |
+| 1747.5 MHz | 1731 MHz | 1723 MHz | 65.2 | 2004 W | 61 °C | 1019 to 1069 mV |
+
+### HBM2 clock, core at the top of the curve
+
+| HBM2 clock | tok/s | Server power |
+|---|---:|---:|
+| 877.5 MHz | 61.8 | 2012 W |
+| 1053 MHz | 64.3 | 2072 W |
+| 1107 MHz | 65.2 | 2004 W |
+| 1120.5 MHz | 65.3 | 2074 W |
+
+1120.5 MHz later produced uncorrectable ECC errors on one card (see
+[GV100_PMU_VF.md](GV100_PMU_VF.md#hbm2-past-1107-mhz)). The value above was
+measured before that.
+
+### Fork at the NVIDIA driver's clocks
+
+With the same probe the fork ran 58.7 tok/s at 1530 / 877.5 MHz (1484 W).
+The NVIDIA driver was not measured with this probe; the comparison between
+the two drivers is the standard benchmark above.
+
+### Fans
+
+Supermicro BMC fan mode, core target 1747.5 MHz, HBM2 at 1120.5 MHz:
+
+| Fan mode | Warmest card | Slowest card | Mean of 8 | Server power | tok/s |
+|---|---:|---:|---:|---:|---:|
+| Optimal | 62 °C | 1722 MHz | 1730 MHz | 2101 W | 65.1 |
+| Heavy IO | 62 °C | 1729 MHz | 1734 MHz | 2010 W | 64.5 |
+| Full | 56 °C | 1731 MHz | 1736 MHz | 2436 W | 63.8 |
+
+### Idle
+
+Server power with the model loaded and no request running: 1045 W at a
+1530 MHz core target, 1151 W at 1710 MHz, 1233 W at 1747.5 MHz.
+
+## What these numbers do not show
+
+- One machine, one model, one day. Other workloads weigh core and memory
+  clock differently.
+- The server's power meter covers the whole machine: two CPUs, fans, eight
+  cards. It was not calibrated against a wall meter.
+- Power under the NVIDIA driver was not measured.
+- No continuous load longer than about half an hour at one operating point.

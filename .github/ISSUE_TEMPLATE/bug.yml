@@ -1,0 +1,28 @@
+name: Bug in the fork's changes
+description: PMU voltage/frequency control, device nodes, Unraid boot script, seed tools. For the driver itself, please report to nvdriver upstream.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This fork changes the GV100 PMU path, the device numbers, the HBM2 ceiling and adds `contrib/unraid`.
+        Everything else is [nvdriver](https://github.com/nvdriver/nvdriver); bugs there belong upstream.
+  - type: input
+    id: version
+    attributes:
+      label: Commit or release
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Cards, VBIOS, kernel, NVIDIA userspace version
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you did and what happened
+      description: Module parameters, the commands you ran, and the output. `dmesg | grep nvidia_rs` if the driver is involved.
+    validations:
+      required: true

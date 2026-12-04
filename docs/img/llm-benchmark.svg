@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 404" width="880" height="404" role="img" aria-label="Bar chart: NVIDIA driver 1530 / 877.5 MHz: 59.3 tokens per second; nvidia_rs 1530 / 877.5 MHz: 57.2 tokens per second; nvidia_rs 1650 / 1053 MHz: 65.1 tokens per second; nvidia_rs 1710 / 1107 MHz: 65.6 tokens per second; nvidia_rs 1740 / 1107 MHz: 67.1 tokens per second" font-family='system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif'>
+<style>
+  .surface { fill: #ffffff; }
+  .ink { fill: #191919; }
+  .ink2 { fill: #666666; }
+  .grid { stroke: #e7e7e7; }
+  .axis { stroke: #c2c2c2; }
+  .fork { fill: #257de0; }
+  .stock { fill: #f47230; }
+  .forkline { stroke: #257de0; }
+  .band { fill: #257de0; fill-opacity: 0.08; }
+  .ring { stroke: #ffffff; }
+  .limit { stroke: #666666; }
+  @media (prefers-color-scheme: dark) {
+    .surface { fill: #191919; }
+    .ink { fill: #efefef; }
+    .ink2 { fill: #9c9c9c; }
+    .grid { stroke: #303030; }
+    .axis { stroke: #474747; }
+    .fork { fill: #338ced; }
+    .stock { fill: #e76624; }
+    .forkline { stroke: #338ced; }
+    .band { fill: #338ced; fill-opacity: 0.12; }
+    .ring { stroke: #191919; }
+    .limit { stroke: #9c9c9c; }
+  }
+</style>
+<rect class="surface" width="880" height="404" rx="12"/>
+<text x="28" y="40" class="ink" font-size="20" font-weight="600" text-anchor="start">LLM decode speed on 8x Tesla V100</text>
+<text x="28" y="64" class="ink2" font-size="13" font-weight="400" text-anchor="start">Completion tokens per second, mean of full benchmark runs. Higher is better.</text>
+<rect class="stock" x="28" y="79" width="12" height="12" rx="2"/>
+<text x="46" y="90" class="ink2" font-size="13" font-weight="400" text-anchor="start">NVIDIA proprietary driver</text>
+<rect class="fork" x="222" y="79" width="12" height="12" rx="2"/>
+<text x="240" y="90" class="ink2" font-size="13" font-weight="400" text-anchor="start">nvidia_rs (this fork)</text>
+<line class="axis" x1="268.0" y1="106" x2="268.0" y2="342" stroke-width="1"/>
+<text x="268.0" y="362" class="ink2" font-size="12" font-weight="400" text-anchor="middle">0</text>
+<line class="grid" x1="400.0" y1="106" x2="400.0" y2="342" stroke-width="1"/>
+<text x="400.0" y="362" class="ink2" font-size="12" font-weight="400" text-anchor="middle">20</text>
+<line class="grid" x1="532.0" y1="106" x2="532.0" y2="342" stroke-width="1"/>
+<text x="532.0" y="362" class="ink2" font-size="12" font-weight="400" text-anchor="middle">40</text>
+<line class="grid" x1="664.0" y1="106" x2="664.0" y2="342" stroke-width="1"/>
+<text x="664.0" y="362" class="ink2" font-size="12" font-weight="400" text-anchor="middle">60</text>
+<text x="499.0" y="386" class="ink2" font-size="12" font-weight="400" text-anchor="middle">tokens per second</text>
+<text x="254" y="127" class="ink" font-size="14" font-weight="600" text-anchor="end">1530 / 877.5 MHz</text>
+<text x="254" y="143" class="ink2" font-size="12" font-weight="400" text-anchor="end">NVIDIA 580.173.02, its maximum</text>
+<path class="stock" d="M268.0 118.0 h387.2 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-387.2 z"/>
+<text x="669.248" y="134" class="ink" font-size="15" font-weight="600" text-anchor="start">59.3</text>
+<text x="254" y="173" class="ink" font-size="14" font-weight="600" text-anchor="end">1530 / 877.5 MHz</text>
+<text x="254" y="189" class="ink2" font-size="12" font-weight="400" text-anchor="end">same clocks</text>
+<path class="fork" d="M268.0 164.0 h373.9 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-373.9 z"/>
+<text x="655.85" y="180" class="ink" font-size="15" font-weight="600" text-anchor="start">57.2</text>
+<text x="698.65" y="180" class="ink2" font-size="13" font-weight="400" text-anchor="start">-3 %</text>
+<text x="254" y="219" class="ink" font-size="14" font-weight="600" text-anchor="end">1650 / 1053 MHz</text>
+<text x="254" y="235" class="ink2" font-size="12" font-weight="400" text-anchor="end">core / HBM2</text>
+<path class="fork" d="M268.0 210.0 h425.5 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-425.5 z"/>
+<text x="707.462" y="226" class="ink" font-size="15" font-weight="600" text-anchor="start">65.1</text>
+<text x="750.262" y="226" class="ink2" font-size="13" font-weight="400" text-anchor="start">+10 %</text>
+<text x="254" y="265" class="ink" font-size="14" font-weight="600" text-anchor="end">1710 / 1107 MHz</text>
+<text x="254" y="281" class="ink2" font-size="12" font-weight="400" text-anchor="end">core / HBM2</text>
+<path class="fork" d="M268.0 256.0 h428.8 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-428.8 z"/>
+<text x="710.828" y="272" class="ink" font-size="15" font-weight="600" text-anchor="start">65.6</text>
+<text x="753.6279999999999" y="272" class="ink2" font-size="13" font-weight="400" text-anchor="start">+11 %</text>
+<text x="254" y="311" class="ink" font-size="14" font-weight="600" text-anchor="end">1740 / 1107 MHz</text>
+<text x="254" y="327" class="ink2" font-size="12" font-weight="400" text-anchor="end">top of the core curve</text>
+<path class="fork" d="M268.0 302.0 h438.6 a4 4 0 0 1 4 4 v14.0 a4 4 0 0 1 -4 4 h-438.6 z"/>
+<text x="720.596" y="318" class="ink" font-size="15" font-weight="600" text-anchor="start">67.1</text>
+<text x="763.396" y="318" class="ink2" font-size="13" font-weight="400" text-anchor="start">+13 %</text>
+</svg>

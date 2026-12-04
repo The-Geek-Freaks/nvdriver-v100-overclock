@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 400" width="880" height="400" role="img" aria-label="Line chart of tokens per second against server power: 1216 W 55.7 tokens per second, 1352 W 59.2 tokens per second, 1460 W 61.0 tokens per second, 1554 W 61.1 tokens per second, 1681 W 63.3 tokens per second, 1900 W 63.7 tokens per second, 1986 W 65.3 tokens per second, 2004 W 65.2 tokens per second" font-family='system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif'>
+<style>
+  .surface { fill: #ffffff; }
+  .ink { fill: #191919; }
+  .ink2 { fill: #666666; }
+  .grid { stroke: #e7e7e7; }
+  .axis { stroke: #c2c2c2; }
+  .fork { fill: #257de0; }
+  .stock { fill: #f47230; }
+  .forkline { stroke: #257de0; }
+  .band { fill: #257de0; fill-opacity: 0.08; }
+  .ring { stroke: #ffffff; }
+  .limit { stroke: #666666; }
+  @media (prefers-color-scheme: dark) {
+    .surface { fill: #191919; }
+    .ink { fill: #efefef; }
+    .ink2 { fill: #9c9c9c; }
+    .grid { stroke: #303030; }
+    .axis { stroke: #474747; }
+    .fork { fill: #338ced; }
+    .stock { fill: #e76624; }
+    .forkline { stroke: #338ced; }
+    .band { fill: #338ced; fill-opacity: 0.12; }
+    .ring { stroke: #191919; }
+    .limit { stroke: #9c9c9c; }
+  }
+</style>
+<rect class="surface" width="880" height="400" rx="12"/>
+<text x="28" y="40" class="ink" font-size="20" font-weight="600" text-anchor="start">What the extra clock costs at the wall</text>
+<text x="28" y="64" class="ink2" font-size="13" font-weight="400" text-anchor="start">Same probe as above. Each point is one core clock, HBM2 at 1107 MHz. Power is the server's own meter.</text>
+<line class="grid" x1="62" y1="338.0" x2="840" y2="338.0" stroke-width="1"/>
+<text x="52" y="342.0" class="ink2" font-size="12" font-weight="400" text-anchor="end">50</text>
+<line class="grid" x1="62" y1="280.0" x2="840" y2="280.0" stroke-width="1"/>
+<text x="52" y="284.0" class="ink2" font-size="12" font-weight="400" text-anchor="end">55</text>
+<line class="grid" x1="62" y1="222.0" x2="840" y2="222.0" stroke-width="1"/>
+<text x="52" y="226.0" class="ink2" font-size="12" font-weight="400" text-anchor="end">60</text>
+<line class="grid" x1="62" y1="164.0" x2="840" y2="164.0" stroke-width="1"/>
+<text x="52" y="168.0" class="ink2" font-size="12" font-weight="400" text-anchor="end">65</text>
+<line class="grid" x1="62" y1="106.0" x2="840" y2="106.0" stroke-width="1"/>
+<text x="52" y="110.0" class="ink2" font-size="12" font-weight="400" text-anchor="end">70</text>
+<text x="136.0952380952381" y="358" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1200</text>
+<text x="284.2857142857143" y="358" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1400</text>
+<text x="432.4761904761905" y="358" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1600</text>
+<text x="580.6666666666666" y="358" class="ink2" font-size="12" font-weight="400" text-anchor="middle">1800</text>
+<text x="728.8571428571429" y="358" class="ink2" font-size="12" font-weight="400" text-anchor="middle">2000</text>
+<line class="axis" x1="62" y1="338" x2="840" y2="338" stroke-width="1"/>
+<text x="451.0" y="384" class="ink2" font-size="12" font-weight="400" text-anchor="middle">whole server under load (W)</text>
+<text x="52" y="92" class="ink2" font-size="12" font-weight="400" text-anchor="end">tokens/s</text>
+<path class="forkline" d="M148.0 271.5 L248.7 231.5 L328.7 209.8 L398.4 209.6 L492.5 183.6 L654.8 178.8 L718.5 160.1 L731.8 162.3" fill="none" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle class="fork ring" cx="148.0" cy="271.5" r="5" stroke-width="2"/>
+<text x="151.9504761904762" y="295.53200000000004" class="ink" font-size="13" font-weight="600" text-anchor="middle">1286 MHz</text>
+<circle class="fork ring" cx="248.7" cy="231.5" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="328.7" cy="209.8" r="5" stroke-width="2"/>
+<text x="332.74285714285713" y="233.82000000000002" class="ink" font-size="13" font-weight="600" text-anchor="middle">1526 MHz</text>
+<circle class="fork ring" cx="398.4" cy="209.6" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="492.5" cy="183.6" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="654.8" cy="178.8" r="5" stroke-width="2"/>
+<text x="658.7619047619048" y="202.848" class="ink" font-size="13" font-weight="600" text-anchor="middle">1708 MHz</text>
+<circle class="fork ring" cx="718.5" cy="160.1" r="5" stroke-width="2"/>
+<circle class="fork ring" cx="731.8" cy="162.3" r="5" stroke-width="2"/>
+<text x="735.8209523809523" y="186.25999999999993" class="ink" font-size="13" font-weight="600" text-anchor="middle">1731 MHz</text>
+</svg>

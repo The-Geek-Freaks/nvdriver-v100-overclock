@@ -1,7 +1,7 @@
 # GV100: voltage and clocks through the PMU, in the original's order
 
-Status 2026-12-04, fork branch `price-llm`. Evidence classes as in `AGENTS.md`:
-[O] observed on the original driver, [H] executed by `nvidia_rs` on hardware.
+Status 2026-12-04. Evidence classes as in `AGENTS.md`: [O] observed on the
+original driver, [H] executed by `nvidia_rs` on hardware.
 
 ## What it does
 
@@ -48,26 +48,71 @@ of the same card [O]; both variants were accepted by the PMU.
 | `v100_p0_gpc_ndiv` | 190 | GPC target in 7.5 MHz steps (204 = 1530 MHz), per-card map as before |
 | `v100_p0_gpc_max_ndiv` | 204 | upper bound of the target on seeded cards, at most 233 |
 | `v100_p0_rail_extra_uv` | 0 | rail voltage above the curve point, capped two grid steps under the PMU's ceiling |
+| `v100_hbm_max_ndiv` | 82 | upper bound of `v100_hbm_ndiv` in 13.5 MHz steps (82 = 1107 MHz, the V100S factory clock), at most 85 |
 
-All three clock parameters are read on every tick, so they can be changed
-through sysfs while a workload runs.
+The clock parameters are read on every tick, so they can be changed through
+sysfs while a workload runs.
+
+The HBM2 clock is independent of the PMU path: it is the PLL coefficient
+nvdriver already programmed. `v100_hbm_max_ndiv` only lifts the bound that
+used to be fixed at 82. On instability signals the driver steps back to 82
+and then down its ladder, as before.
+
+## The original's device numbers
+
+`nvidia_rs` also registers char major 195 (`nvidia-frontend`: minor 255 is the
+control node, minor N is GPU N) and a char major named `nvidia-uvm`. An open
+is handed to the misc node of the same function. With nodes created under the
+original's names (`mknod /dev/nvidiactl c 195 255`, `/dev/nvidia<N>`,
+`/dev/nvidia-uvm` at the major `/proc/devices` shows) and two empty modules
+named `nvidia` and `nvidia_uvm` for `/sys/module`, NVML, `nvidia-smi` and the
+NVIDIA container toolkit work without bind mounts and existing containers
+start unchanged. `contrib/unraid/nvrs-boot.sh` does all of it. Registration
+of major 195 fails harmlessly while the original driver holds it.
 
 ## Results on hardware [H]
 
-Eight V100-SXM2-32GB, VBIOS 88.00.80.00.01, kernel 6.18.38, module
-`nvidia_rs-stock-vf-4.ko`.
+Eight V100-SXM2-32GB, VBIOS 88.00.80.00.01, kernel 6.18.38. The numbers of the
+LLM service are in [BENCHMARK.md](BENCHMARK.md).
 
-- Seven cards: start sequence accepted (status 0 throughout), 1530 MHz at
-  831.25 to 862.5 mV per card, followers at the original's dividers
-  (193/183/189), return to 718.75 mV / 555 MHz on unload, PMU unload clean.
-  The original chose 837.5 to 868.75 mV on the same cards at similar temperature.
-- One card, stepped live: 1290 MHz at 743.75 mV, 1425 at 800, 1530 at 850,
-  1590 at 887.5, 1650 at 937.5, 1710 at 1000 mV. PyTorch correctness probes
-  pass at each point. The PMU's ceiling read 1,068,750 uV.
+- All eight cards: start sequence accepted (status 0 throughout), followers at
+  the original's dividers (193/183/189 at 1530 MHz), return to 718.75 mV /
+  555 MHz on unload, PMU unload clean. At 1530 MHz the cards sat at 837.5 to
+  868.75 mV; the original chose 837.5 to 868.75 mV on the same cards at
+  similar temperature [O].
+- Rail under LLM decode, lowest and highest of the eight cards: 731 to 756 mV
+  at 1290 MHz, 788 to 813 at 1425, 838 to 869 at 1530, 869 to 906 at 1590,
+  913 to 950 at 1650, 969 to 1025 at 1710. The PMU's ceiling reads
+  1,068,750 uV on every card.
+- At the top of the curve (target 233, 1747.5 MHz) the cards deliver 1716 to
+  1740 MHz under load. The curve asks for more voltage as the die warms, the
+  PMU stops at its ceiling, and the card runs the highest clock that voltage
+  allows. Fans at full speed (6 K cooler) moved the slowest card from 1722 to
+  1731 MHz.
 - Under an FP16 GEMM load the GPC divider reads back 172 to 186 whatever the
   rail (856 to 1031 mV): the voltage-regime NAFLL lowers its own frequency.
-  Throughput 87.9 it/s at a 1290 MHz target, 90.2 at 1530, 92.2 at 1710.
-  The original measured 1529 to 1537 MHz effective under LLM decode [O].
+  Under LLM decode it holds the target up to 1710 MHz.
+- `nvidia_rs` unloaded and loaded again on all eight cards without the
+  original in between (`contrib/unraid/nvrs-boot.sh reload`): 10 s, all PMUs
+  accepted the sequence again.
+
+### HBM2 past 1107 MHz
+
+`v100_hbm_max_ndiv=83` (1120.5 MHz) locked on all eight cards and ran about
+25 minutes of decode load without an error. Then one card counted about
+30,900 uncorrectable (DED) and no correctable errors. The ECC poll raised the
+instability epoch on every tick with a new count, and since the epoch is
+shared, all eight cards stepped down the ladder to 877.5 MHz within seconds.
+
+- The count kept rising slowly at 877.5 MHz until the model was reloaded:
+  data written during the bad period was still being read.
+- The FBPA counters survive a module reload. `nvidia-smi` shows that card's
+  volatile uncorrected count until the machine restarts; a new session takes
+  the value it finds as its baseline and does not back off on it.
+- After a step-down, writing the same `v100_hbm_ndiv` again changes nothing.
+  Write a different value, or reload the module.
+- 82 (1107 MHz, the V100S factory clock) has not produced an error on any of
+  the eight cards.
 
 ## What went wrong on the way
 
@@ -85,10 +130,14 @@ Eight V100-SXM2-32GB, VBIOS 88.00.80.00.01, kernel 6.18.38, module
 
 ## Open
 
-- A full eight-card LLM benchmark against the original, then memory-clock steps.
 - Power: the PMGR groups are loaded but the PMGR load command is not sent, so
-  the PMU does not enforce a board power limit. Targets above 1530 MHz need a
-  power reading first (CLK and PMGR status copy-outs are not read yet).
+  the PMU does not enforce a board power limit, and the PWR_DEVICE copy-out is
+  not read, so `nvidia-smi` shows no power. At the wall the eight-card server
+  drew 1460 W at 1530 MHz and about 2000 W at the top of the curve.
+- At the original's own clocks (1530 / 877.5 MHz) the LLM service runs about
+  3 % slower than on the original driver. Not yet explained.
+- One instability signal steps all cards down, because the epoch is global.
+  A per-card epoch would keep the other seven at their clock.
 - PMGR function 4 and 2, PERFMON (unit 0x11), I2C/InfoROM (unit 0x0c) and the
   callback form of PERF 0x0a are not reproduced.
 - The groups come from the original driver's memory, not from the VBIOS. The

@@ -13,8 +13,11 @@
 # worst case is the system as it was before. Everything changed here lives in
 # RAM; the persistent pieces are this directory and those two lines.
 #
+#   nvrs-boot.sh reload     with nvidia_rs already running and no GPU in use:
+#                           unload it and load it again (new nvrs.conf or module)
+#
 #   nvidia_rs.ko            built for exactly this kernel
-#   dummy/nvidia{,_uvm}.ko  empty placeholders (NVML looks for /sys/module/nvidia)
+#   placeholder/nvidia{,_uvm}.ko  empty modules (NVML looks for /sys/module/nvidia)
 #   fw/                     firmware search path: nvidia-rs/<ver>/gv100.fw,
 #                           nvidia-rs/pmu-seed/<dddd>-<bb>-<dd>.<f>.bin
 #   nvrs.conf               KREL        kernel release the module was built for
@@ -36,6 +39,7 @@ NCC=/etc/nvidia-container-runtime/config.toml
 FWPARAM=/sys/module/firmware_class/parameters/path
 fw_before=$(tr -d '\n' < $FWPARAM)
 started=$SECONDS
+mode=${1:-boot}
 
 nodes_off() {
     rm -f /dev/nvidiactl /dev/nvidia[0-9]* /dev/nvidia-uvm /dev/nvidia-uvm-tools
@@ -44,19 +48,32 @@ nodes_off() {
 # The original registers a PCI driver; the placeholder of the same name does not.
 original_loaded() { [ -e /sys/module/nvidia/drivers/pci:nvidia ]; }
 
+gpu_user() {
+    for p in /proc/[0-9]*; do
+        if ls -l "$p/fd" 2>/dev/null | grep -q ' -> /dev/nvidia'; then
+            echo "${p#/proc/} ($(cat "$p/comm" 2>/dev/null))"
+            return 0
+        fi
+    done
+    return 1
+}
+
+unload_rs() {
+    [ -d /sys/module/nvidia_rs ] || return 0
+    for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do
+        [ -e "$d" ] && printf %s "${d##*/}" > /sys/bus/pci/drivers/nvidia_rs/unbind
+    done
+    for i in $(seq 60); do [ "$(cat /sys/module/nvidia_rs/refcnt 2>/dev/null || echo 0)" = 0 ] && break; sleep 1; done
+    rmmod nvidia_rs
+}
+
 original() {
     echo "FALLBACK after $((SECONDS - started)) s: $*"
     nodes_off
     if ! original_loaded; then
         for m in nvidia_uvm nvidia; do [ -d /sys/module/$m ] && rmmod $m; done
     fi
-    if [ -d /sys/module/nvidia_rs ]; then
-        for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do
-            [ -e "$d" ] && printf %s "${d##*/}" > /sys/bus/pci/drivers/nvidia_rs/unbind
-        done
-        for i in $(seq 60); do [ "$(cat /sys/module/nvidia_rs/refcnt 2>/dev/null || echo 0)" = 0 ] && break; sleep 1; done
-        rmmod nvidia_rs
-    fi
+    unload_rs
     rm -f "$BLOCK"
     sed -i 's/^load-kmods = false/load-kmods = true/' "$NCC" 2>/dev/null
     if [ -n "$fw_before" ]; then printf %s "$fw_before" > $FWPARAM; else printf '\0' > $FWPARAM; fi
@@ -67,25 +84,37 @@ original() {
     exit 1
 }
 
-[ -d /sys/module/nvidia_rs ] && { echo "nvidia_rs is already loaded"; exit 0; }
-[ "$(uname -r)" = "$KREL" ] || { echo "kernel is not $KREL: original driver stays"; exit 0; }
-[ -r "$D/nvidia_rs.ko" ] || { echo "no module: original driver stays"; exit 0; }
-[ "$(modinfo -F vermagic "$D/nvidia_rs.ko" | cut -d' ' -f1)" = "$KREL" ] || { echo "module vermagic mismatch: original driver stays"; exit 0; }
+[ "$(uname -r)" = "$KREL" ] || { echo "kernel is not $KREL: nothing changed"; exit 0; }
+[ -r "$D/nvidia_rs.ko" ] || { echo "no module: nothing changed"; exit 0; }
+[ "$(modinfo -F vermagic "$D/nvidia_rs.ko" | cut -d' ' -f1)" = "$KREL" ] || { echo "module vermagic mismatch: nothing changed"; exit 0; }
 if [ $(($(cat /proc/sys/kernel/tainted) & 128)) -ne 0 ]; then echo "kernel has oopsed: not touching the driver"; exit 0; fi
-if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "blocked NVIDIA task: not touching the driver"; exit 0; fi
-# The swap was only ever run on cards the original driver had brought up first.
-original_loaded || { echo "original driver is not loaded: nothing to replace"; exit 0; }
-seen=$(timeout 120 nvidia-smi -L 2>/dev/null | grep -c '^GPU')
-[ "$seen" = "$GPUS" ] || { echo "original driver sees $seen of $GPUS GPUs: it stays"; exit 0; }
-for p in /proc/[0-9]*; do
-    if ls -l "$p/fd" 2>/dev/null | grep -q ' -> /dev/nvidia'; then echo "GPU in use by ${p#/proc/} ($(cat "$p/comm" 2>/dev/null)): original driver stays"; exit 0; fi
-done
 
-printf 'install nvidia /bin/false\ninstall nvidia_uvm /bin/false\ninstall nvidia_modeset /bin/false\ninstall nvidia_drm /bin/false\n' > "$BLOCK"
-sed -i 's/^load-kmods = true/load-kmods = false/' "$NCC" 2>/dev/null
-for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
-    [ -d /sys/module/$m ] && { rmmod $m || original "rmmod $m"; }
-done
+block_original() {
+    printf 'install nvidia /bin/false\ninstall nvidia_uvm /bin/false\ninstall nvidia_modeset /bin/false\ninstall nvidia_drm /bin/false\n' > "$BLOCK"
+    sed -i 's/^load-kmods = true/load-kmods = false/' "$NCC" 2>/dev/null
+}
+
+if [ "$mode" = reload ]; then
+    # nvidia_rs unloaded and loaded again, to apply a changed nvrs.conf or module.
+    [ -d /sys/module/nvidia_rs ] || { echo "reload: nvidia_rs is not loaded"; exit 1; }
+    user=$(gpu_user) && { echo "reload: GPU in use by $user"; exit 1; }
+    nodes_off
+    for m in nvidia_uvm nvidia; do [ -d /sys/module/$m ] && rmmod $m; done
+    unload_rs || { echo "reload: nvidia_rs did not unload"; exit 1; }
+    block_original
+else
+    [ -d /sys/module/nvidia_rs ] && { echo "nvidia_rs is already loaded (nvrs-boot.sh reload loads it again)"; exit 0; }
+    if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then echo "blocked NVIDIA task: not touching the driver"; exit 0; fi
+    # The swap was only ever run on cards the original driver had brought up first.
+    original_loaded || { echo "original driver is not loaded: nothing to replace"; exit 0; }
+    seen=$(timeout 120 nvidia-smi -L 2>/dev/null | grep -c '^GPU')
+    [ "$seen" = "$GPUS" ] || { echo "original driver sees $seen of $GPUS GPUs: it stays"; exit 0; }
+    user=$(gpu_user) && { echo "GPU in use by $user: original driver stays"; exit 0; }
+    block_original
+    for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
+        [ -d /sys/module/$m ] && { rmmod $m || original "rmmod $m"; }
+    done
+fi
 printf %s "$D/fw" > $FWPARAM
 echo "nvrs-boot: loading nvidia_rs ($$)" > /dev/kmsg
 set -f  # MODULE_ARGS may hold pci_target=*
@@ -94,7 +123,7 @@ insmod "$D/nvidia_rs.ko" $MODULE_ARGS
 loaded=$?
 set +f
 [ "$loaded" = 0 ] || original "insmod nvidia_rs"
-insmod "$D/dummy/nvidia.ko" && insmod "$D/dummy/nvidia_uvm.ko" || original "placeholder modules"
+insmod "$D/placeholder/nvidia.ko" && insmod "$D/placeholder/nvidia_uvm.ko" || original "placeholder modules"
 grep -q '^195 nvidia-frontend' /proc/devices || original "major 195 not registered"
 uvm=$(awk '$2 == "nvidia-uvm" { print $1 }' /proc/devices)
 [ -n "$uvm" ] || original "no nvidia-uvm major"
@@ -120,4 +149,4 @@ for try in $(seq 12); do
     sleep 5
 done
 [ "$slow" = 0 ] || original "$slow GPUs below $MIN_GPC_MHZ MHz after $try tries: $(printf '%s' "$clocks" | tr '\n' ';')"
-echo "nvidia_rs active after $((SECONDS - started)) s: $seen GPUs, core/memory MHz: $(printf '%s' "$clocks" | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
+echo "nvidia_rs active ($mode) after $((SECONDS - started)) s: $seen GPUs, core/memory MHz: $(printf '%s' "$clocks" | sort | uniq -c | tr -s ' ' | tr '\n' ';')"

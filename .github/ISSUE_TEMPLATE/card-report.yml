@@ -1,0 +1,40 @@
+name: Card report (it works / it does not)
+description: Tell us how your Tesla V100 behaves with the PMU voltage/frequency control. Every card variant we hear about helps.
+title: "[card] <model>, <clocks you reached>"
+labels: ["card-report"]
+body:
+  - type: input
+    id: card
+    attributes:
+      label: Card
+      description: Model and memory size, for example V100-SXM2-32GB, V100 PCIe 16GB, V100S, FHHL.
+    validations:
+      required: true
+  - type: input
+    id: vbios
+    attributes:
+      label: VBIOS version
+      description: "`nvidia-smi --query-gpu=vbios_version --format=csv`"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Kernel and NVIDIA userspace version
+      placeholder: "6.18.38, userspace 580.173.02"
+    validations:
+      required: true
+  - type: input
+    id: clocks
+    attributes:
+      label: Highest stable clocks (core / HBM2)
+      description: "`nvidia-smi --query-gpu=clocks.gr,clocks.mem --format=csv` under load, and the `v100_p0_gpc_ndiv` / `v100_hbm_ndiv` you set."
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened
+      description: Workload, temperatures, ECC counters, anything that failed. If a PMU halted, please include `dmesg | grep nvidia_rs`.
+    validations:
+      required: true

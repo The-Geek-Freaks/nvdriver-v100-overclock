@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: nvdriver upstream
+    url: https://github.com/nvdriver/nvdriver/issues
+    about: The driver itself (CUDA, UVM, other GPUs, build problems not related to this fork).
