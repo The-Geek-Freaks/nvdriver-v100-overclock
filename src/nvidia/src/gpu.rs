@@ -628,3 +628,4 @@ pub mod gv100_pmu_clk;
 pub mod gv100_pmu_clk_prog;
 pub mod gv100_pmu_clk_wire;
 pub mod gv100_pmu_fll;
+pub mod gv100_pmu_stock;
