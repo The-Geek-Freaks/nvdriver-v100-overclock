@@ -44,10 +44,10 @@ tokens each). Speed is completion tokens per second after the first token.
 | Driver | Core / HBM2 clock | Mean tok/s | vs. NVIDIA | Runs |
 |---|---|---:|---:|---:|
 | NVIDIA 580.173.02 (proprietary) | 1530 / 877.5 MHz, its maximum | 59.3 |  | 3 |
-| nvidia_rs (this fork) | 1530 / 877.5 MHz | 57.2 | -3 % | 2 |
+| nvidia_rs (this fork) | 1530 / 877.5 MHz | 59.7 | +1 % | 6 |
 | nvidia_rs (this fork) | 1650 / 1053 MHz | 65.1 | +10 % | 1 |
 | nvidia_rs (this fork) | 1710 / 1107 MHz | 65.6 | +11 % | 5 |
-| nvidia_rs (this fork) | **1740 / 1107 MHz** | **67.1** | **+13 %** | 11 |
+| nvidia_rs (this fork) | **1740 / 1107 MHz** | **67.1** | **+13 %** | 19 |
 
 How to read it:
 
@@ -72,8 +72,9 @@ point). Single points still scatter by 1 to 3 tok/s; the trend is what counts:
   curve 1.5 tok/s ahead of 1710 MHz.
 - **HBM2 clock**: the step from 877.5 to 1107 MHz was worth roughly 3 tok/s
   at the top core clock.
-- **At NVIDIA's own clocks the fork is about 3 % slower than NVIDIA's driver**
-  (57.2 against 59.3 tok/s). All of the gain comes from the clocks.
+- **At NVIDIA's own clocks the two drivers are equally fast** (59.7 against
+  59.3 tok/s in the standard benchmark). All of the gain comes from the
+  clocks.
 
 ### What it costs
 
@@ -204,6 +205,8 @@ You need the NVIDIA driver installed once more, to capture the seeds.
 | `v100_p0_rail_extra_uv` | 0 | rail voltage above the curve point, capped under the PMU's limit |
 | `v100_hbm_ndiv` | 82 | HBM2 clock target (65 = 877.5 MHz, 82 = 1107 MHz) |
 | `v100_hbm_max_ndiv` | 82 | upper bound for the HBM2 target, at most 85 (1147.5 MHz) |
+| `v100_vf_period` | 1 | seconds between two readings of the PMU's curve |
+| `v100_vf_settle` | 1 | readings in a row before a new curve point is applied |
 | `v100_pmu_seed` | 1 | use a card's seed when one is installed |
 
 ## Before you run this on your cards

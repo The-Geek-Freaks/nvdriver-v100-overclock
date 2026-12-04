@@ -22,7 +22,7 @@ of the six.
 | Driver | Core / HBM2 clock (MHz) | Mean tok/s | vs. NVIDIA | Runs |
 |---|---|---:|---:|---:|
 | NVIDIA 580.173.02 | 1530 / 877.5 | 59.3 |  | 3 |
-| nvidia_rs (this fork) | 1530 / 877.5 | 57.2 | -3 % | 2 |
+| nvidia_rs (this fork) | 1530 / 877.5 | 59.7 | +1 % | 6 |
 | nvidia_rs (this fork) | 1530 / 1053 | 61.9 | +4 % | 1 |
 | nvidia_rs (this fork) | 1590 / 999 | 61.9 | +4 % | 1 |
 | nvidia_rs (this fork) | 1590 / 1053 | 63.3 | +7 % | 1 |
@@ -30,12 +30,18 @@ of the six.
 | nvidia_rs (this fork) | 1710 / 1053 | 66.2 | +12 % | 1 |
 | nvidia_rs (this fork) | 1710 / 1107 | 65.6 | +11 % | 5 |
 | nvidia_rs (this fork) | 1740 / 1080 | 67.6 | +14 % | 1 |
-| nvidia_rs (this fork) | 1740 / 1107 | 67.1 | +13 % | 11 |
+| nvidia_rs (this fork) | 1740 / 1107 | 67.1 | +13 % | 19 |
 | nvidia_rs (this fork) | 1740 / 1120.5 | 65.3 | +10 % | 5 |
 
 1740 MHz is the target at the top of the PMU's curve; the cards hold 1716 to
 1740 MHz there. 1740 / 1120.5 later failed with uncorrectable ECC errors on one
 card and is not a usable point.
+
+Two runs at 1530 / 877.5 MHz from 16:23 and 16:25 are listed but not in the
+means. They were taken a few minutes before that card began to count memory
+errors, right after the service had come down from 1120.5 MHz, and came out
+3 % lower than the six runs made after the driver and the model had been
+loaded again.
 
 ### Every run
 
@@ -70,8 +76,8 @@ The six numbers are the requests in order (German, Python, planning, twice).
 | 12-04 15:44 | nvidia_rs | 1740 / 1120.5 | 64.92 | 66.94 | 55 67 72 54 67 74 |  |
 | 12-04 15:46 | nvidia_rs | 1710 / 1107 | 63.91 | 66.65 | 55 66 71 53 67 71 |  |
 | 12-04 15:47 | nvidia_rs | 1740 / 1120.5 | 65.59 | 69.12 | 57 69 71 54 69 73 |  |
-| 12-04 16:23 | nvidia_rs | 1530 / 877.5 | 58.12 | 61.23 | 49 60 62 51 62 64 |  |
-| 12-04 16:25 | nvidia_rs | 1530 / 877.5 | 56.39 | 58.90 | 46 56 64 48 61 62 |  |
+| 12-04 16:23 | nvidia_rs | 1530 / 877.5 | 58.12 | 61.23 | 49 60 62 51 62 64 | minutes before the HBM2 errors |
+| 12-04 16:25 | nvidia_rs | 1530 / 877.5 | 56.39 | 58.90 | 46 56 64 48 61 62 | minutes before the HBM2 errors |
 | 12-04 16:56 | nvidia_rs | 1740 / 1107 | 65.01 | 67.69 | 50 65 74 57 70 73 | warm-up |
 | 12-04 16:57 | nvidia_rs | 1740 / 1107 | 67.40 | 67.63 | 58 70 78 58 65 75 | warm-up |
 | 12-04 16:59 | nvidia_rs | 1740 / 1107 | 65.10 | 67.96 | 59 71 69 54 67 71 | warm-up |
@@ -84,6 +90,23 @@ The six numbers are the requests in order (German, Python, planning, twice).
 | 12-04 17:11 | nvidia_rs | 1740 / 1107 | 67.00 | 70.81 | 57 71 74 55 71 75 |  |
 | 12-04 17:12 | nvidia_rs | 1740 / 1107 | 67.12 | 69.56 | 56 73 77 55 66 75 |  |
 | 12-04 17:14 | nvidia_rs | 1740 / 1107 | 67.16 | 70.23 | 61 70 76 53 70 73 |  |
+| 12-04 17:35 | nvidia_rs | 1740 / 1107 | 64.94 | 67.42 | 51 64 72 58 71 74 | warm-up |
+| 12-04 17:36 | nvidia_rs | 1740 / 1107 | 67.67 | 68.22 | 59 68 74 59 68 77 | warm-up |
+| 12-04 17:38 | nvidia_rs | 1740 / 1107 | 66.19 | 69.59 | 54 68 73 56 71 75 | warm-up |
+| 12-04 17:40 | nvidia_rs | 1740 / 1107 | 67.13 | 69.26 | 60 69 75 57 69 72 |  |
+| 12-04 17:41 | nvidia_rs | 1740 / 1107 | 66.56 | 68.38 | 55 66 75 57 71 75 | curve read every 5 s, settle 3 |
+| 12-04 17:43 | nvidia_rs | 1740 / 1107 | 67.82 | 69.81 | 59 70 74 59 70 75 |  |
+| 12-04 17:45 | nvidia_rs | 1740 / 1107 | 66.79 | 68.32 | 56 68 73 58 69 77 | curve read every 5 s, settle 3 |
+| 12-04 17:47 | nvidia_rs | 1740 / 1107 | 68.13 | 70.23 | 60 71 74 60 69 75 |  |
+| 12-04 17:48 | nvidia_rs | 1740 / 1107 | 67.24 | 70.77 | 57 70 75 56 72 75 | curve read every 5 s, settle 3 |
+| 12-04 17:50 | nvidia_rs | 1740 / 1107 | 66.72 | 70.37 | 56 68 73 57 72 75 |  |
+| 12-04 17:52 | nvidia_rs | 1740 / 1107 | 67.48 | 70.20 | 57 71 75 57 70 76 | curve read every 5 s, settle 3 |
+| 12-04 17:54 | nvidia_rs | 1530 / 877.5 | 60.18 | 63.17 | 51 63 68 51 63 65 |  |
+| 12-04 17:56 | nvidia_rs | 1530 / 877.5 | 59.46 | 62.30 | 50 63 65 49 62 68 | curve read every 5 s, settle 3 |
+| 12-04 17:58 | nvidia_rs | 1530 / 877.5 | 59.47 | 63.04 | 51 63 67 49 64 63 |  |
+| 12-04 18:00 | nvidia_rs | 1530 / 877.5 | 59.54 | 62.00 | 51 62 67 51 62 64 | curve read every 5 s, settle 3 |
+| 12-04 18:02 | nvidia_rs | 1530 / 877.5 | 59.46 | 61.12 | 50 63 67 49 60 68 |  |
+| 12-04 18:04 | nvidia_rs | 1530 / 877.5 | 60.32 | 61.29 | 50 64 69 55 59 66 | curve read every 5 s, settle 3 |
 
 The first three runs after a model load are slower (61.6, 64.2, 65.9 tok/s at
 the same clocks on 4 December) and are marked `warm-up`. They are not in the
@@ -133,7 +156,24 @@ measured before that.
 
 With the same probe the fork ran 58.7 tok/s at 1530 / 877.5 MHz (1484 W).
 The NVIDIA driver was not measured with this probe; the comparison between
-the two drivers is the standard benchmark above.
+the two drivers is the standard benchmark above (59.7 against 59.3 tok/s).
+
+## Reading the curve less often
+
+Standard benchmark, alternating run by run between the behaviour so far
+(curve read every second, a new point applied at once) and
+`v100_vf_period=5`, `v100_vf_settle=3`. "Changes" is the number of rail and
+clock changes all eight cards made during the run.
+
+| Clocks | Setting | Mean tok/s of the runs | Changes per run |
+|---|---|---|---|
+| 1740 / 1107 MHz | every second, at once | 67.1, 67.8, 68.1, 66.7 (mean 67.5) | 18, 10, 15, 20 |
+| 1740 / 1107 MHz | every 5 s, settle 3 | 66.6, 66.8, 67.2, 67.5 (mean 67.0) | 6, 4, 4, 7 |
+| 1530 / 877.5 MHz | every second, at once | 60.2, 59.5, 59.5 (mean 59.7) | 0, 0, 0 |
+| 1530 / 877.5 MHz | every 5 s, settle 3 | 59.5, 59.5, 60.3 (mean 59.8) | 0, 0, 0 |
+
+No difference in tokens per second. At 1530 MHz the curve point did not move
+at all during the runs.
 
 ### Fans
 

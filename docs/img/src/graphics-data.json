@@ -1,0 +1,287 @@
+{
+  "benchmark": [
+    {
+      "driver": "stock",
+      "clocks": "1530 / 877.5 MHz",
+      "note": "NVIDIA 580.173.02, its maximum",
+      "mean": 59.28
+    },
+    {
+      "driver": "fork",
+      "clocks": "1530 / 877.5 MHz",
+      "note": "same clocks",
+      "mean": 59.74
+    },
+    {
+      "driver": "fork",
+      "clocks": "1650 / 1053 MHz",
+      "note": "core / HBM2",
+      "mean": 65.07
+    },
+    {
+      "driver": "fork",
+      "clocks": "1710 / 1107 MHz",
+      "note": "core / HBM2",
+      "mean": 65.58
+    },
+    {
+      "driver": "fork",
+      "clocks": "1740 / 1107 MHz",
+      "note": "top of the core curve",
+      "mean": 67.13
+    }
+  ],
+  "vf_curve": {
+    "caption": "Rail voltage the PMU firmware chose under load. Line: median of eight V100. Band: all eight cards.",
+    "ceiling_mv": 1068.75,
+    "points": [
+      [
+        1286,
+        746.875
+      ],
+      [
+        1421,
+        803.125
+      ],
+      [
+        1526,
+        856.25
+      ],
+      [
+        1587,
+        890.625
+      ],
+      [
+        1646,
+        937.5
+      ],
+      [
+        1708,
+        1003.125
+      ],
+      [
+        1722,
+        1053.125
+      ],
+      [
+        1731,
+        1062.5
+      ]
+    ],
+    "band": [
+      [
+        1286,
+        731.25,
+        756.25
+      ],
+      [
+        1421,
+        787.5,
+        812.5
+      ],
+      [
+        1526,
+        837.5,
+        868.75
+      ],
+      [
+        1587,
+        868.75,
+        906.25
+      ],
+      [
+        1646,
+        912.5,
+        950.0
+      ],
+      [
+        1708,
+        968.75,
+        1025.0
+      ],
+      [
+        1722,
+        993.75,
+        1068.75
+      ],
+      [
+        1731,
+        1018.75,
+        1068.75
+      ]
+    ]
+  },
+  "hero": {
+    "kicker": "OPEN-SOURCE DRIVER FORK",
+    "title": "Tesla V100 at 1740 MHz",
+    "subtitle": "The card's own voltage control, past NVIDIA's clock limit",
+    "tiles": [
+      [
+        "+13 %",
+        "LLM tokens per second",
+        "vs. NVIDIA's driver, 8x V100"
+      ],
+      [
+        "1740 MHz",
+        "core clock",
+        "NVIDIA's driver: 1530 MHz"
+      ],
+      [
+        "1107 MHz",
+        "HBM2 memory clock",
+        "NVIDIA's driver: 877.5 MHz"
+      ]
+    ],
+    "footer": "nvidia-smi, CUDA and Docker containers run unchanged  \u00b7  MIT  \u00b7  github.com/The-Geek-Freaks"
+  },
+  "scaling": {
+    "caption": "Fixed prompts at temperature 0, six requests per point, all eight cards. Single points scatter by 1 to 3 tok/s.",
+    "y_range": [
+      50,
+      70
+    ],
+    "y_ticks": [
+      50,
+      55,
+      60,
+      65,
+      70
+    ],
+    "core_at_hbm": "1107",
+    "core_range": [
+      1250,
+      1780
+    ],
+    "core_ticks": [
+      1300,
+      1400,
+      1500,
+      1600,
+      1700
+    ],
+    "core": [
+      [
+        1286,
+        55.73
+      ],
+      [
+        1421,
+        59.18
+      ],
+      [
+        1526,
+        61.05
+      ],
+      [
+        1587,
+        61.07
+      ],
+      [
+        1646,
+        63.31
+      ],
+      [
+        1708,
+        63.72
+      ],
+      [
+        1722,
+        65.34
+      ],
+      [
+        1731,
+        65.15
+      ]
+    ],
+    "hbm_range": [
+      850,
+      1150
+    ],
+    "hbm_ticks": [
+      900,
+      1000,
+      1100
+    ],
+    "hbm": [
+      [
+        877.5,
+        61.8
+      ],
+      [
+        1053,
+        64.33
+      ],
+      [
+        1107,
+        65.15
+      ]
+    ]
+  },
+  "power": {
+    "caption": "Same probe as above. Each point is one core clock, HBM2 at 1107 MHz. Power is the server's own meter.",
+    "points": [
+      [
+        1216,
+        55.73,
+        "1286 MHz"
+      ],
+      [
+        1352,
+        59.18,
+        ""
+      ],
+      [
+        1460,
+        61.05,
+        "1526 MHz"
+      ],
+      [
+        1554,
+        61.07,
+        ""
+      ],
+      [
+        1681,
+        63.31,
+        ""
+      ],
+      [
+        1900,
+        63.72,
+        "1708 MHz"
+      ],
+      [
+        1986,
+        65.34,
+        ""
+      ],
+      [
+        2004,
+        65.15,
+        "1731 MHz"
+      ]
+    ],
+    "x_range": [
+      1100,
+      2150
+    ],
+    "x_ticks": [
+      1200,
+      1400,
+      1600,
+      1800,
+      2000
+    ],
+    "y_range": [
+      50,
+      70
+    ],
+    "y_ticks": [
+      50,
+      55,
+      60,
+      65,
+      70
+    ]
+  }
+}

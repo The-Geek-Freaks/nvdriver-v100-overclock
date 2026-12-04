@@ -49,6 +49,8 @@ of the same card [O]; both variants were accepted by the PMU.
 | `v100_p0_gpc_max_ndiv` | 204 | upper bound of the target on seeded cards, at most 233 |
 | `v100_p0_rail_extra_uv` | 0 | rail voltage above the curve point, capped two grid steps under the PMU's ceiling |
 | `v100_hbm_max_ndiv` | 82 | upper bound of `v100_hbm_ndiv` in 13.5 MHz steps (82 = 1107 MHz, the V100S factory clock), at most 85 |
+| `v100_vf_period` | 1 | seconds between two readings of the curve (1 to 60) |
+| `v100_vf_settle` | 1 | a new curve point is applied once it has been the plan this many readings in a row (1 to 60) |
 
 The clock parameters are read on every tick, so they can be changed through
 sysfs while a workload runs.
@@ -92,6 +94,11 @@ LLM service are in [BENCHMARK.md](BENCHMARK.md).
 - Under an FP16 GEMM load the GPC divider reads back 172 to 186 whatever the
   rail (856 to 1031 mV): the voltage-regime NAFLL lowers its own frequency.
   Under LLM decode it holds the target up to 1710 MHz.
+- At the top of the curve the eight cards together made 10 to 20 rail and
+  clock changes per 100 s of decode. With `v100_vf_period=5` and
+  `v100_vf_settle=3` it was 4 to 7. Tokens per second did not differ (67.5
+  against 67.0, four runs each), so both parameters default to 1. A new
+  `v100_p0_gpc_ndiv` or `v100_p0_rail_extra_uv` is applied at once in any case.
 - `nvidia_rs` unloaded and loaded again on all eight cards without the
   original in between (`contrib/unraid/nvrs-boot.sh reload`): 10 s, all PMUs
   accepted the sequence again.
@@ -134,8 +141,6 @@ shared, all eight cards stepped down the ladder to 877.5 MHz within seconds.
   the PMU does not enforce a board power limit, and the PWR_DEVICE copy-out is
   not read, so `nvidia-smi` shows no power. At the wall the eight-card server
   drew 1460 W at 1530 MHz and about 2000 W at the top of the curve.
-- At the original's own clocks (1530 / 877.5 MHz) the LLM service runs about
-  3 % slower than on the original driver. Not yet explained.
 - One instability signal steps all cards down, because the epoch is global.
   A per-card epoch would keep the other seven at their clock.
 - PMGR function 4 and 2, PERFMON (unit 0x11), I2C/InfoROM (unit 0x0c) and the
