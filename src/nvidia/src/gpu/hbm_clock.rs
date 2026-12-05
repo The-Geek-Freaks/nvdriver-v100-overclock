@@ -332,6 +332,77 @@ pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
     None
 }
 
+/// One instability counter per GPU. A card that reports an instability (DRAM
+/// ECC error, scrub timeout, RC fault) steps its own HBM2 clock down and the
+/// others keep theirs. A signal without a known GPU, and one for a GPU beyond
+/// the table, counts for every card.
+pub struct GpuEpochs {
+    ids: [core::sync::atomic::AtomicU32; GpuEpochs::SLOTS],
+    epochs: [core::sync::atomic::AtomicU32; GpuEpochs::SLOTS],
+    all: core::sync::atomic::AtomicU32,
+}
+
+impl Default for GpuEpochs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuEpochs {
+    pub const SLOTS: usize = 16;
+    /// The id of a GPU that is not known.
+    pub const UNKNOWN: u32 = u32::MAX;
+
+    pub const fn new() -> Self {
+        use core::sync::atomic::AtomicU32;
+        Self {
+            ids: [const { AtomicU32::new(u32::MAX) }; GpuEpochs::SLOTS],
+            epochs: [const { AtomicU32::new(0) }; GpuEpochs::SLOTS],
+            all: AtomicU32::new(0),
+        }
+    }
+
+    fn slot(&self, gpu_id: u32) -> Option<&core::sync::atomic::AtomicU32> {
+        use core::sync::atomic::Ordering;
+        if gpu_id == Self::UNKNOWN {
+            return None;
+        }
+        for (id, epoch) in self.ids.iter().zip(self.epochs.iter()) {
+            let mut seen = id.load(Ordering::Acquire);
+            if seen == Self::UNKNOWN {
+                seen = match id.compare_exchange(
+                    Self::UNKNOWN,
+                    gpu_id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => gpu_id,
+                    Err(now) => now,
+                };
+            }
+            if seen == gpu_id {
+                return Some(epoch);
+            }
+        }
+        None
+    }
+
+    pub fn signal(&self, gpu_id: u32) {
+        use core::sync::atomic::Ordering;
+        match self.slot(gpu_id) {
+            Some(epoch) => epoch.fetch_add(1, Ordering::Release),
+            None => self.all.fetch_add(1, Ordering::Release),
+        };
+    }
+
+    /// Changes whenever this GPU, or all of them, were signalled.
+    pub fn epoch(&self, gpu_id: u32) -> u32 {
+        use core::sync::atomic::Ordering;
+        let own = self.slot(gpu_id).map_or(0, |epoch| epoch.load(Ordering::Acquire));
+        own.wrapping_add(self.all.load(Ordering::Acquire))
+    }
+}
+
 /// Adaptive HBM2 stability backoff controller: starts at flagship `82` (1107 MHz) and
 /// automatically steps down on CE timeout, ECC poison/error, or RC fault until stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -956,6 +1027,28 @@ mod tests {
             set_gv100_hbm_ndiv(&mut gpu, 65, |_| {}),
             HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 67 && to.ndiv() == 65
         ));
+    }
+
+    #[test]
+    fn instability_is_counted_per_gpu() {
+        let epochs = GpuEpochs::new();
+        assert_eq!(epochs.epoch(0x1a00), 0);
+        epochs.signal(0x1a00);
+        epochs.signal(0x1a00);
+        assert_eq!(epochs.epoch(0x1a00), 2);
+        assert_eq!(epochs.epoch(0x1b00), 0);
+        // Without a known GPU the signal is everyone's.
+        epochs.signal(GpuEpochs::UNKNOWN);
+        assert_eq!(epochs.epoch(0x1a00), 3);
+        assert_eq!(epochs.epoch(0x1b00), 1);
+        assert_eq!(epochs.epoch(GpuEpochs::UNKNOWN), 1);
+        // Two slots are taken; of forty more GPUs fourteen get one, the rest count for all.
+        for id in 0..40u32 {
+            epochs.signal(0x100 + id);
+        }
+        assert_eq!(epochs.epoch(0x100), 1 + 1 + 26);
+        assert_eq!(epochs.epoch(0x1b00), 1 + 26);
+        assert_eq!(epochs.epoch(0x1a00), 2 + 1 + 26);
     }
 
     #[test]

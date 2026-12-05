@@ -1205,7 +1205,6 @@ pub(crate) unsafe fn service_replayable_faults(
 /// Performs Robust Channel (RC) fault recovery for a cancelled/fatal MMU fault under
 /// `nv_rs_rmapi_lock`: disables/preempts the faulting TSG, rebuilds the runlist, clears
 /// engine faults, and writes Xid `xid_code` into record 0 of every TSG channel's
-use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Updates live BAR0 GV100 FBPA DRAM ECC counts for the GPU owned by `pci`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1238,18 +1237,38 @@ pub(crate) unsafe fn update_live_ecc(
     }
 }
 
-/// Monotonic counter incremented on GPU instability events (CE scrub timeout, ECC poison,
-/// or RC fault) so GV100's adaptive HBM2 auto-backoff steps down automatically.
-static HBM_INSTABILITY_EPOCH: AtomicU32 = AtomicU32::new(0);
+/// Per-GPU counters incremented on instability events (CE scrub timeout, ECC poison,
+/// or RC fault) so GV100's adaptive HBM2 auto-backoff steps the affected card down.
+static HBM_INSTABILITY_EPOCHS: nv_rs_core::gpu::hbm_clock::GpuEpochs =
+    nv_rs_core::gpu::hbm_clock::GpuEpochs::new();
 
-#[inline]
-pub(crate) fn signal_hbm_instability() {
-    HBM_INSTABILITY_EPOCH.fetch_add(1, Ordering::Release);
+/// The GPU id of `pci`, or `GpuEpochs::UNKNOWN`.
+#[cfg(not(nv_rs_edu_guest))]
+fn hbm_gpu_id(pci: *mut core::ffi::c_void) -> u32 {
+    unsafe extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    if pci.is_null() {
+        return nv_rs_core::gpu::hbm_clock::GpuEpochs::UNKNOWN;
+    }
+    unsafe { nv_rs_pci_gpu_id(pci) }
 }
 
 #[inline]
-pub(crate) fn hbm_instability_epoch() -> u32 {
-    HBM_INSTABILITY_EPOCH.load(Ordering::Acquire)
+pub(crate) fn signal_hbm_instability_gpu(gpu_id: u32) {
+    HBM_INSTABILITY_EPOCHS.signal(gpu_id);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+pub(crate) fn signal_hbm_instability(pci: *mut core::ffi::c_void) {
+    HBM_INSTABILITY_EPOCHS.signal(hbm_gpu_id(pci));
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+pub(crate) fn hbm_instability_epoch(pci: *mut core::ffi::c_void) -> u32 {
+    HBM_INSTABILITY_EPOCHS.epoch(hbm_gpu_id(pci))
 }
 
 /// `error_notifier`. Returns the number of channels notified.
@@ -1289,7 +1308,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
         }
         let mut os = KernelOs;
         // Signal adaptive HBM2 stability backoff on any live RC / ECC poison fault.
-        signal_hbm_instability();
+        signal_hbm_instability_gpu(gpu_id);
         // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
         if xid_code == 94 || xid_code == 95 {
             static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =

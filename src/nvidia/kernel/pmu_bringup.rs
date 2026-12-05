@@ -2708,7 +2708,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                 }
                                 let mut seen_instability_epoch =
-                                    crate::rmapi_node::hbm_instability_epoch();
+                                    crate::rmapi_node::hbm_instability_epoch(io.registers.pci_token());
                                 let mut live_mclk_khz = hbm_session.current_khz;
                                 let init_ecc =
                                     nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(io.registers);
@@ -2746,9 +2746,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             state.target_khz = stock_vf_target_khz(tick_io.registers.pci_token());
                                             let saved_budget = *field!(tick_io, budget);
                                             *field!(tick_io, budget) = None;
-                                            if let Err(status) = stock_vf_tick(&mut tick_io, state) {
-                                                tick_io.parts.notes.note(NOTE_STOCK_VF + 0xe1, status.0);
-                                                stock_vf_dead = true;
+                                            match stock_vf_tick(&mut tick_io, state) {
+                                                Ok(()) => state.failures = 0,
+                                                Err(status) => {
+                                                    // One lost or refused request must not end the
+                                                    // following for good: the next tick sends the
+                                                    // whole sequence again. Three in a row end it.
+                                                    tick_io.parts.notes.note(NOTE_STOCK_VF + 0xe1, status.0);
+                                                    state.failures += 1;
+                                                    state.dirty = true;
+                                                    stock_vf_dead = state.failures >= 3;
+                                                }
                                             }
                                             *field!(tick_io, budget) = saved_budget;
                                         }
@@ -2794,11 +2802,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     {
                                         prev_ecc_sbe = ecc.total_sbe;
                                         prev_ecc_dbe = ecc.total_dbe;
-                                        crate::rmapi_node::signal_hbm_instability();
+                                        crate::rmapi_node::signal_hbm_instability(regs.pci_token());
                                     }
                                     // Adaptive HBM2 auto-backoff on instability (CE timeout / ECC / RC fault)
                                     // plus bidirectional live sysfs tuning (up or down), guarded by HbmSession.
-                                    let cur_epoch = crate::rmapi_node::hbm_instability_epoch();
+                                    let cur_epoch = crate::rmapi_node::hbm_instability_epoch(regs.pci_token());
                                     if cur_epoch != seen_instability_epoch {
                                         if let Some(st) = stock_p0.as_mut() {
                                             if st.force_backoff(regs, 160, &mut |us| unsafe { nv_rs_os_busy_us(us) }).is_err() {
@@ -2844,7 +2852,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         match st.tick(regs, |us| unsafe { nv_rs_os_busy_us(us) }) {
                                             Ok(_) | Err(nv_rs_core::gpu::gv100_p0_boost::StockP0Error::SensorFailed) => {}
                                             Err(_) => {
-                                                crate::rmapi_node::signal_hbm_instability();
+                                                crate::rmapi_node::signal_hbm_instability(regs.pci_token());
                                                 return false;
                                             }
                                         }
@@ -3068,9 +3076,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         if let Some(v) = firmware_voltage.as_ref() {
                                             let ok = runtime_pmu_volt_restore(&mut io, v.current_uv, v.initial_uv);
                                             io.parts.notes.note(0x564f_0031, u32::from(ok));
-                                            if !ok { crate::rmapi_node::signal_hbm_instability(); }
+                                            if !ok { crate::rmapi_node::signal_hbm_instability(io.registers.pci_token()); }
                                         }
-                                    } else { crate::rmapi_node::signal_hbm_instability(); }
+                                    } else { crate::rmapi_node::signal_hbm_instability(io.registers.pci_token()); }
                                 } else if let Some(saved_p0) = p0_restore {
                                     nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
                                         io.registers, saved_p0, |us| unsafe { nv_rs_os_busy_us(us) },
@@ -4011,8 +4019,9 @@ fn runtime_pmu_volt_restore(
 /// Notes of the stock-order V/F path (`gv100_pmu_stock`): +0x10.. a fuse
 /// fingerprint word that differs, +0x21/+0x22 the
 /// planned rail and GPC clock, +0x23/+0x24 the PWM-derived rail and the GPC
-/// NAFLL divider read back after a change, +0xe0/+0xe1/+0xe2 the status of a
-/// failed start, tick and of the return to the boot point.
+/// NAFLL divider read back after a change, +0x25 the requested rail of a
+/// change after which the rail read back outside the band, +0xe0/+0xe1/+0xe2
+/// the status of a failed start, tick and of the return to the boot point.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_STOCK_VF: u32 = 0x5356_0000;
 
@@ -4027,6 +4036,11 @@ struct StockVf {
     applied_extra_uv: u32,
     settle: nv_rs_core::gpu::gv100_pmu_stock::Settle,
     ticks: u32,
+    /// Ticks that failed in a row.
+    failures: u32,
+    /// A change was begun and not completed: the next tick sends the plan
+    /// again even if it is the applied one.
+    dirty: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4155,7 +4169,7 @@ fn stock_vf_change(
     io: &mut PmuIo<'_, '_>,
     change: &nv_rs_core::gpu::gv100_pmu_stock::Change,
     lowering: bool,
-) -> Result<(), NvStatus> {
+) -> Result<bool, NvStatus> {
     use nv_rs_core::gpu::gv100_pmu_stock as stock;
     let bad = NvStatus::INVALID_ARGUMENT;
     io.parts.notes.note(NOTE_STOCK_VF + 0x21, change.voltage_uv);
@@ -4198,15 +4212,10 @@ fn stock_vf_change(
     let ndiv = (io.registers.read32(0x0013_2a50)? >> 8) & 0x1ff;
     io.parts.notes.note(NOTE_STOCK_VF + 0x23, rail);
     io.parts.notes.note(NOTE_STOCK_VF + 0x24, ndiv);
-    // The PMU's frequency controller may sit a few grid steps above the
-    // requested rail; anything else means the change did not take.
-    if duty & 0x8000_0000 != 0
-        || rail < change.voltage_uv
-        || rail > change.voltage_uv + 4 * stock::GRID_STEP_UV
-    {
-        return Err(NvStatus(0xffff));
-    }
-    Ok(())
+    // Every command was accepted. Whether the rail is the requested one is
+    // the caller's to judge: the PMU's frequency controller trims it by a few
+    // grid steps either way.
+    Ok(duty & 0x8000_0000 == 0 && stock::rail_follows(change.voltage_uv, rail))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4233,7 +4242,11 @@ fn stock_vf_begin(
     }
     let extra_uv = unsafe { nv_rs_v100_p0_rail_extra_uv() };
     let change = stock_vf_plan(io, target_khz, extra_uv)?;
-    stock_vf_change(io, &change, false)?;
+    // At the start a rail that is not the requested one means the PMU does
+    // not control it: the card stays on its boot rail.
+    if !stock_vf_change(io, &change, false)? {
+        return Err(NvStatus(0xffff));
+    }
     Ok(StockVf {
         initial_uv,
         target_khz,
@@ -4242,6 +4255,8 @@ fn stock_vf_begin(
         applied_extra_uv: extra_uv,
         settle: nv_rs_core::gpu::gv100_pmu_stock::Settle::new(),
         ticks: 0,
+        failures: 0,
+        dirty: false,
     })
 }
 
@@ -4260,15 +4275,23 @@ fn stock_vf_tick(io: &mut PmuIo<'_, '_>, state: &mut StockVf) -> Result<(), NvSt
     let asked = state.target_khz != state.applied_khz || extra_uv != state.applied_extra_uv;
     state.ticks = state.ticks.wrapping_add(1);
     let period = unsafe { nv_rs_v100_vf_period() }.clamp(1, 60);
-    if !asked && state.ticks % period != 0 {
+    if !asked && !state.dirty && state.ticks % period != 0 {
         return Ok(());
     }
     let change = stock_vf_plan(io, state.target_khz, extra_uv)?;
     let settle = unsafe { nv_rs_v100_vf_settle() }.clamp(1, 60);
-    if state.settle.follow(&state.change, &change, settle, asked) {
+    if state.dirty || state.settle.follow(&state.change, &change, settle, asked) {
         let lowering = change.clocks_khz[0] < state.change.clocks_khz[0];
-        stock_vf_change(io, &change, lowering)?;
+        // Once every command is accepted this is the point the PMU holds,
+        // whatever the rail reads back. A rail outside the band is noted and
+        // the curve keeps being followed: giving up here left two cards on
+        // the point of that moment for a night.
+        let followed = stock_vf_change(io, &change, lowering)?;
         state.change = change;
+        state.dirty = false;
+        if !followed {
+            io.parts.notes.note(NOTE_STOCK_VF + 0x25, change.voltage_uv);
+        }
     }
     state.applied_khz = state.target_khz;
     state.applied_extra_uv = extra_uv;
@@ -4283,7 +4306,7 @@ fn stock_vf_end(io: &mut PmuIo<'_, '_>, state: &StockVf) -> Result<(), NvStatus>
     *field!(io, budget) = None;
     let result = stock_vf_plan(io, 555_000, 0).and_then(|mut change| {
         change.voltage_uv = change.voltage_uv.max(state.initial_uv);
-        stock_vf_change(io, &change, true)
+        stock_vf_change(io, &change, true).map(|_| ())
     });
     *field!(io, budget) = saved_budget;
     result
