@@ -17,6 +17,8 @@ Tesla V100-SXM2-32GB. Nothing else has run this.
 | `nvrs.conf.example` | its settings |
 | `placeholder/` | two empty modules named `nvidia` and `nvidia_uvm`; NVML looks for `/sys/module/nvidia` |
 | `prepare-kernel-tree.sh` | makes a build tree for the Unraid kernel, which ships without headers |
+| `keepwarm.sh` | keeps a model service loaded and warm, reloads the driver when the service cannot load |
+| `keepwarm.conf.example` | its settings |
 
 ## Setup
 
@@ -88,6 +90,27 @@ that use the GPUs and run
 It unloads `nvidia_rs` and loads it again without the original driver in
 between (10 s for eight cards here), with the same checks and the same
 fallback as at boot.
+
+## Keeping a service loaded
+
+`keepwarm.sh` is a loop for one container that serves a model over an
+OpenAI-compatible API. It starts the container when it is not running, sends
+two long requests after every start (the first requests after a model load
+are slower), and a short one every five minutes when nobody else has used the
+service, which also shows within minutes that it still answers. When the
+service restarts over and over, when GPU memory can no longer be allocated,
+when it is up but does not answer, or when a card's voltage/clock following
+has ended, it stops the GPU containers, runs `nvrs-boot.sh reload` and starts
+them again, at most three times an hour.
+
+Install `keepwarm.sh` and a `keepwarm.conf` next to `nvrs-boot.sh` and add to
+`/boot/config/go`, after the line that starts `emhttp`:
+
+    setsid /bin/bash /boot/config/nvdriver/keepwarm.sh run >/dev/null 2>&1 &
+
+`keepwarm.sh status` shows what it saw last; its log is
+`/var/log/keepwarm.log`. Before you stop the containers yourself:
+`touch /var/run/keepwarm.hold`, and remove the file when you are done.
 
 ## Going back
 

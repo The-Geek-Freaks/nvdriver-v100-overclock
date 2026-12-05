@@ -198,3 +198,7 @@ Server power with the model loaded and no request running: 1045 W at a
   cards. It was not calibrated against a wall meter.
 - Power under the NVIDIA driver was not measured.
 - No continuous load longer than about half an hour at one operating point.
+- Stability over days. After 14 hours at the 1740 MHz target, mostly idle,
+  the first request of the morning ended in GPU page faults and an outage
+  (see [GV100_PMU_VF.md](GV100_PMU_VF.md#what-went-wrong-on-the-way)). The
+  server has run 1710 / 1107 MHz since.

@@ -9,7 +9,7 @@
 [![GPU: Tesla V100](https://img.shields.io/badge/GPU-Tesla%20V100%20(GV100)-76b900.svg)](docs/GV100_PMU_VF.md)
 [![Tested on 8x V100](https://img.shields.io/badge/tested%20on-8x%20V100--SXM2--32GB-informational.svg)](docs/BENCHMARK.md)
 
-**About 13 % more LLM tokens per second on eight Tesla V100, compared with
+**11 to 13 % more LLM tokens per second on eight Tesla V100, compared with
 NVIDIA's proprietary driver at the highest clocks it allows.** Same cards, same
 model, same container. The only thing that changed is the kernel driver.
 
@@ -56,7 +56,9 @@ How to read it:
 - The service is about 8 % slower for the first runs after a model load.
   Those runs are left out, for both drivers.
 - No request failed and no ECC error (corrected or uncorrected) was counted
-  on any card at any point in the table.
+  on any card during the runs in the table. What happened after 14 hours at
+  the top of the curve is under
+  [Before you run this on your cards](#before-you-run-this-on-your-cards).
 - Every run is listed in [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ### Where the extra clock still pays off
@@ -85,8 +87,8 @@ and about 2000 W at the top of the curve. Voltage rises faster than clock up
 there: the last 13 % of core clock cost about 37 % more power for about 7 %
 more tokens. Idle, the difference is smaller (1045 W at 1530 MHz, 1233 W at
 the top). If you pay for the power yourself, 1530 to 1650 MHz with the fast
-memory clock is the efficient place to be; we run the top because the box
-exists to answer as fast as it can.
+memory clock is the efficient place to be. We ran the top of the curve for a
+day and now run 1710 / 1107 MHz, for the reason given further down.
 
 ## How it works
 
@@ -141,7 +143,8 @@ The full description, with the evidence for each step, is in
   `/dev/nvidia-uvm` are accepted by NVML and the NVIDIA container toolkit. No
   bind mounts, no launcher, no changes to existing containers.
 - **Unraid boot integration** with automatic return to the NVIDIA driver if
-  anything fails: [contrib/unraid](contrib/unraid/README.md).
+  anything fails, and a watchdog that keeps a model service loaded and warm
+  and reloads the driver when it has to: [contrib/unraid](contrib/unraid/README.md).
 - **Read-only tools** for the PMU: seed capture, check and diff, and a tracer
   for the PMU command queues of the original driver.
 
@@ -211,6 +214,14 @@ You need the NVIDIA driver installed once more, to capture the seeds.
 
 ## Before you run this on your cards
 
+- **The top of the curve did not hold overnight.** After 14 hours at the
+  1740 MHz target, the first request after an idle night ended in GPU page
+  faults; the service went down and could not load again until the driver
+  was reloaded. A bug in this fork had ended the voltage following on two
+  cards the evening before (fixed in v0.2.0-v100.3), so we cannot say whether
+  the clock or the bug was the cause. Until we can, our server runs
+  1710 / 1107 MHz (+11 %), where the rail sits 40 to 100 mV under the PMU's
+  ceiling. Do not use v0.2.0-v100.1 or .2.
 - **One failure costs a restart.** A PMU that receives a command it rejects
   halts, and then neither driver can use that card until the machine has been
   restarted. It happened once during development (a command was missing from
@@ -256,7 +267,7 @@ once: to capture the seeds and to extract the firmware.
 
 **How much faster will my workload be?**
 It depends on what limits it. Core clock helps compute-bound work, HBM2 clock
-helps memory-bound work. Our LLM service gained about 13 %; the upstream
+helps memory-bound work. Our LLM service gained 11 to 13 %; the upstream
 project measured up to 27 % on memory-bound kernels from the HBM2 clock alone
 ([README.upstream.md](README.upstream.md)).
 
@@ -296,9 +307,10 @@ holen wollten.
 **Kurzfassung auf Deutsch:** Der NVIDIA-Treiber begrenzt eine Tesla V100 auf
 1530 MHz Kerntakt und 877,5 MHz Speichertakt. Dieser Fork des quelloffenen
 Rust-Treibers nvdriver nutzt die Spannungs- und Taktregelung der Karte selbst
-und erreicht 1740 MHz Kerntakt bei 1107 MHz Speichertakt, ohne NVIDIAs eigene
-Spannungsgrenze zu überschreiten. Auf acht V100 bringt das rund 13 % mehr
-Tokens pro Sekunde bei der LLM-Inferenz. `nvidia-smi`, CUDA und bestehende
+und erreicht bis zu 1740 MHz Kerntakt bei 1107 MHz Speichertakt, ohne NVIDIAs
+eigene Spannungsgrenze zu überschreiten. Auf acht V100 bringt das 11 bis 13 %
+mehr Tokens pro Sekunde bei der LLM-Inferenz; im Dauerbetrieb fahren wir
+1710 MHz. `nvidia-smi`, CUDA und bestehende
 Docker-Container laufen unverändert weiter, auch unter Unraid.
 
 If this is useful to you, a star helps other V100 owners find it.

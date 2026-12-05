@@ -1,0 +1,16 @@
+# Settings for keepwarm.sh; install as keepwarm.conf next to it. Sourced by bash.
+
+# The container that serves the model, and the port inside it that speaks the
+# OpenAI-compatible API (the published address is looked up with `docker port`).
+SERVICE=my-llm
+PORT=8080
+
+# The model name the API expects.
+MODEL=my-model
+
+# Other containers that use the GPUs: stopped and started around a driver
+# reload, and started when they are not running.
+EXTRA=""
+
+# Seconds between two short requests while nobody else uses the service.
+PROBE_EVERY=300

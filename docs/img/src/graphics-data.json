@@ -113,17 +113,17 @@
   },
   "hero": {
     "kicker": "OPEN-SOURCE DRIVER FORK",
-    "title": "Tesla V100 at 1740 MHz",
+    "title": "Tesla V100 at 1710 MHz",
     "subtitle": "The card's own voltage control, past NVIDIA's clock limit",
     "tiles": [
       [
-        "+13 %",
+        "+11 %",
         "LLM tokens per second",
         "vs. NVIDIA's driver, 8x V100"
       ],
       [
-        "1740 MHz",
-        "core clock",
+        "1710 MHz",
+        "core clock, up to 1740 measured",
         "NVIDIA's driver: 1530 MHz"
       ],
       [

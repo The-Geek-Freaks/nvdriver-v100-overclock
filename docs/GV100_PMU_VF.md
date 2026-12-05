@@ -135,14 +135,36 @@ shared, all eight cards stepped down the ladder to 877.5 MHz within seconds.
   monitoring exporter otherwise triggers `modprobe nvidia`, which fails on
   `/proc/driver/nvidia` and taints the kernel with a warning each time.
 
+- Up to v0.2.0-v100.2 a change after which the rail read back below the
+  request ended the following of that card for good. It happened twice within
+  a day, each time by one grid step (requested 1,056,250 uV, read 1,050,000;
+  requested 1,068,750, read 1,062,500), after changes every command of which
+  the PMU had accepted: its frequency controller trims the rail either way.
+  The two cards stayed on the point of that moment. The next morning the
+  first request after an idle night ended in GPU page faults (`UVM replayable
+  fault batch serviced: raw=36 mapped=0`), the service died, and on five
+  cards the scrub channel could not be preempted any more, so that every
+  allocation failed (`note 53430001 dead0002`) and the service could not load
+  until the driver was reloaded. Whether the two frozen cards or the
+  1740 MHz target caused the faults is not known. Since v0.2.0-v100.3 the
+  band is four steps on both sides, a rail outside it is noted (`53560025`)
+  and the curve keeps being followed, and a failed tick is sent again (three
+  in a row end the following, `535600e1`).
+
 ## Open
 
+- After a workload has died on GPU page faults, the scrub channel of the
+  affected cards stays stuck until `nvidia_rs` is reloaded.
+  `contrib/unraid/keepwarm.sh` notices and reloads; the cause is open.
+- No operating point above the original's 1530 MHz has run for more than a
+  day yet.
 - Power: the PMGR groups are loaded but the PMGR load command is not sent, so
   the PMU does not enforce a board power limit, and the PWR_DEVICE copy-out is
   not read, so `nvidia-smi` shows no power. At the wall the eight-card server
   drew 1460 W at 1530 MHz and about 2000 W at the top of the curve.
-- One instability signal steps all cards down, because the epoch is global.
-  A per-card epoch would keep the other seven at their clock.
+- Instability signals are counted per GPU since v0.2.0-v100.3 (as upstream
+  does since 3899321); upstream also narrowed what counts as a signal, this
+  fork has not.
 - PMGR function 4 and 2, PERFMON (unit 0x11), I2C/InfoROM (unit 0x0c) and the
   callback form of PERF 0x0a are not reproduced.
 - The groups come from the original driver's memory, not from the VBIOS. The
