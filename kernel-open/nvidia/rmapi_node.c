@@ -3254,9 +3254,10 @@ void nv_rs_rmapi_os_free_pages(u64 token)
 void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
 {
     void *ptr = NULL;
+    u64 charge = 0;
     bool destroy;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr);
+    destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr, &charge);
     if (ptr)
         ((struct nv_rs_rmapi_alloc *)ptr)->l2_evict_failed = true;
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -3264,7 +3265,7 @@ void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
         return;
     nv_rs_rmapi_alloc_unmap(ptr);
     if (destroy)
-        nv_rs_rmapi_alloc_destroy(ptr);
+        nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
 /* nv_vmap (580.178.04 nv-vm.c:634-656), which nv_alloc_kernel_mapping asks for a cached mapping only for
@@ -4554,7 +4555,7 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
         /* Fast spin first (~6 us typical on silicon), then 1 us paced up to ~100 ms. */
         for (poll = 0; poll < 101000u; poll++) {
             err = node->read32(node->cookie, steps[s].reg, &val);
-            if (err || val == U32_MAX) {
+            if (err || val == U32_MAX || (val >> 20) == 0xbad) {
                 pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush lost on BAR0 0x%x (err=%d val=0x%x)\n",
                                    node->gpu_id, steps[s].reg, err, val);
                 return -ENODEV;
