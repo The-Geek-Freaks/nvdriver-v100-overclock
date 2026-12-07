@@ -1,7 +1,8 @@
 # GV100: voltage and clocks through the PMU, in the original's order
 
-Status 2026-12-04. Evidence classes as in `AGENTS.md`: [O] observed on the
-original driver, [H] executed by `nvidia_rs` on hardware.
+Status 2026-12-07 (build 9, the fork merged with nvdriver master of that
+day). Evidence classes as in `AGENTS.md`: [O] observed on the original
+driver, [H] executed by `nvidia_rs` on hardware.
 
 ## What it does
 
@@ -150,21 +151,42 @@ shared, all eight cards stepped down the ladder to 877.5 MHz within seconds.
   band is four steps on both sides, a rail outside it is noted (`53560025`)
   and the curve keeps being followed, and a failed tick is sent again (three
   in a row end the following, `535600e1`).
+- On 6 December the outage came back with v0.2.0-v100.3 at the 1710 MHz
+  target, 21 hours after the driver had been loaded, and this time the kernel
+  log shows the order. First `RM_ALLOC class=0x40 status=0x56`: an allocation
+  of video memory refused with NOT_SUPPORTED. Enough pages were free, but not
+  in one piece, and nvdriver v0.2.0 allocated video memory contiguously only;
+  the cards were 93 to 97 % full. Five seconds later the page faults (Xid 31,
+  `mapped=0`). One second after them the HBM2 clock went from 1107 to
+  1053 MHz, because every fault that reached the RC recovery counted as a
+  memory instability. When the service restarted, allocations failed with
+  `status=0x65` on the stuck scrub channel. nvdriver changed both after
+  v0.2.0: video memory may be non-contiguous
+  ([#243](https://github.com/nvdriver/nvdriver/issues/243)), and only DRAM
+  ECC errors, ECC Xids and a scrub timeout step the HBM2 clock down
+  ([#260](https://github.com/nvdriver/nvdriver/issues/260)). The fork has
+  both since its merge with nvdriver master of 7 December 2026 (build 9).
+  How the night of 5 December began is not known; that log was gone.
 
 ## Open
 
-- After a workload has died on GPU page faults, the scrub channel of the
-  affected cards stays stuck until `nvidia_rs` is reloaded.
-  `contrib/unraid/keepwarm.sh` notices and reloads; the cause is open.
+- After both outages the scrub channel of the affected cards stayed stuck
+  until `nvidia_rs` was reloaded (`contrib/unraid/keepwarm.sh` notices and
+  reloads). Both times the HBM2 clock had been stepped down on a page fault
+  right before; since build 9 a page fault no longer does that. Whether the
+  scrub channel can still get stuck after a fault has not been seen either
+  way, and build 9 has not yet run for days.
 - No operating point above the original's 1530 MHz has run for more than a
   day yet.
 - Power: the PMGR groups are loaded but the PMGR load command is not sent, so
   the PMU does not enforce a board power limit, and the PWR_DEVICE copy-out is
-  not read, so `nvidia-smi` shows no power. At the wall the eight-card server
-  drew 1460 W at 1530 MHz and about 2000 W at the top of the curve.
-- Instability signals are counted per GPU since v0.2.0-v100.3 (as upstream
-  does since 3899321); upstream also narrowed what counts as a signal, this
-  fork has not.
+  not read, so `nvidia-smi` shows no power. nvdriver's own PMU power path
+  (`v100_pmu_power`) and its PROM capture before the PMU start stay off on a
+  card with a seed. At the wall the eight-card server drew 1460 W at 1530 MHz
+  and about 2000 W at the top of the curve.
+- Instability signals are counted per GPU, since build 9 by nvdriver's own
+  code: a DRAM ECC error, an ECC Xid (48, 63, 64, 94, 95) or a scrub timeout
+  steps that card's HBM2 clock down, other faults do not.
 - PMGR function 4 and 2, PERFMON (unit 0x11), I2C/InfoROM (unit 0x0c) and the
   callback form of PERF 0x0a are not reproduced.
 - The groups come from the original driver's memory, not from the VBIOS. The

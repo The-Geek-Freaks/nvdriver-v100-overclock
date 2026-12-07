@@ -1,6 +1,6 @@
 # Benchmark runs
 
-Everything measured for this fork on 3 and 4 December 2026, on one machine:
+Everything measured for this fork on 3, 4 and 7 December 2026, on one machine:
 eight Tesla V100-SXM2-32GB (VBIOS 88.00.80.00.01) in a Supermicro
 SYS-4029GP-TVRT, kernel 6.18.38, NVIDIA userspace 580.173.02.
 
@@ -190,6 +190,37 @@ Supermicro BMC fan mode, core target 1747.5 MHz, HBM2 at 1120.5 MHz:
 Server power with the model loaded and no request running: 1045 W at a
 1530 MHz core target, 1151 W at 1710 MHz, 1233 W at 1747.5 MHz.
 
+## Build 9 against build 8
+
+Build 9 is the fork merged with nvdriver master of 7 December 2026
+(`cf955f97`); build 8 is the fork on nvdriver v0.2.0. Standard benchmark at
+1710 / 1107 MHz on 7 December. For each row the driver was swapped with
+`nvrs-boot.sh reload` and the model loaded again; the first three runs after
+a load are left out as before.
+
+| Build | Age of the service | Mean tok/s of the runs | Mean |
+|---|---|---|---:|
+| 8 | 23 hours after the model load | 65.9, 66.6, 67.2, 66.8, 67.0 | 66.7 |
+| 9 | 10 to 20 minutes | 63.5, 62.7, 64.5, 63.4, 64.2 | 63.7 |
+| 8 | 10 to 20 minutes | 63.5, 65.3, 63.9, 63.0, 64.4 | 64.0 |
+| 9 | 10 to 20 minutes | 64.9, 64.3, 63.4, 64.0, 63.4 | 64.0 |
+
+The two builds are equally fast. The 2.7 tok/s between the first row and the
+others belong to the age of the service, not to the driver: build 8 loses
+them as well when it is loaded again.
+
+Four identical requests one after another (the warm-up prompt of
+`keepwarm.sh`, temperature 0, 1024 tokens each) took 68.5 s with build 8 and
+65.8 s and 67.5 s with build 9. Over those four requests the model's processes spent
+199 s of CPU time in the kernel with build 8 and 214 s and 195 s with build 9,
+and the host read 13 to 16 GB from disk with either build: minutes after a
+load the service still fetches several GB per request from disk. That is the
+likely reason for the slower young service; it was not measured on the
+day-old one.
+
+Most runs on this page were taken minutes after a load and compare with each
+other. They do not compare with a service that has been up for a day.
+
 ## What these numbers do not show
 
 - One machine, one model, one day. Other workloads weigh core and memory
@@ -201,4 +232,6 @@ Server power with the model loaded and no request running: 1045 W at a
 - Stability over days. After 14 hours at the 1740 MHz target, mostly idle,
   the first request of the morning ended in GPU page faults and an outage
   (see [GV100_PMU_VF.md](GV100_PMU_VF.md#what-went-wrong-on-the-way)). The
-  server has run 1710 / 1107 MHz since.
+  server has run 1710 / 1107 MHz since and went down the same way once more
+  on 6 December. Build 9 carries nvdriver's changes for what the kernel log
+  showed that day; it has not yet run for days.

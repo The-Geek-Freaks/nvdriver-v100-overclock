@@ -1,5 +1,26 @@
 # Rust NVIDIA driver reconstruction: handoff
 
+## V100 fork log (nvdriver-v100-overclock)
+
+This file is upstream's engineering log and is kept as upstream wrote it. The fork's own
+state is in `docs/GV100_PMU_VF.md` and `docs/BENCHMARK.md`; hardware runs on the fork's
+8x V100-SXM2-32GB host are noted here, newest first.
+
+- **2026-12-07, build 9 (merge of nvdriver master `cf955f97`, commit `d9ccd851`):** module
+  SHA-256 `2549a4d0d2c288f58bc11556bab5b33a05c8fcf7fd1bc1641d226a0e484b4ff1`, built for
+  6.18.38-Unraid. Offline: 1962 host tests, clippy, `check_kernel_module.py` (largest stack
+  1016), return-thunk coverage 4102/4102, all 348 undefined symbols exported by the running
+  kernel. Planned run: replace build 8 through `contrib/unraid/nvrs-boot.sh reload` with the
+  unchanged settings (core step 228, memory step 82), measure the standard benchmark
+  before and after. Way back: put the build 8 module in place and reload.
+  **Result:** loaded twice (11 s and 10 s), unloaded once in between, each time 8 GPUs at
+  1710 / 1107 MHz, the PMU's V/F control active on all eight, 48 NVLink connections as
+  with build 8, no PMU note, no ECC count, the service's API validation passed. Standard
+  benchmark 10 to 20 minutes after the model load: build 9 63.7 and 64.0 tok/s, build 8
+  64.0 (five runs each); the worker kthreads now idle in state I instead of D. In
+  service since 11:12 with `keepwarm.sh` watching. Not yet shown: that the outage of
+  2026-12-06 stays away (see `docs/GV100_PMU_VF.md`), which takes days.
+
 Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC** below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.

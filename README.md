@@ -5,7 +5,7 @@
 # nvdriver-v100-overclock
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Based on nvdriver v0.2.0](https://img.shields.io/badge/based%20on-nvdriver%20v0.2.0-success.svg)](https://github.com/nvdriver/nvdriver)
+[![Based on nvdriver master of 2026-12-07](https://img.shields.io/badge/based%20on-nvdriver%20master%202026--12--07-success.svg)](https://github.com/nvdriver/nvdriver)
 [![GPU: Tesla V100](https://img.shields.io/badge/GPU-Tesla%20V100%20(GV100)-76b900.svg)](docs/GV100_PMU_VF.md)
 [![Tested on 8x V100](https://img.shields.io/badge/tested%20on-8x%20V100--SXM2--32GB-informational.svg)](docs/BENCHMARK.md)
 
@@ -54,7 +54,9 @@ How to read it:
 - Single runs scatter by about 1.5 tok/s, because the requests sample at
   temperature 1. A row with one or two runs carries that uncertainty in full.
 - The service is about 8 % slower for the first runs after a model load.
-  Those runs are left out, for both drivers.
+  Those runs are left out, for both drivers. It keeps gaining for hours
+  after that (at 1710 / 1107 MHz: 64.0 tok/s ten minutes after a load, 66.7
+  a day later, with the same driver), so compare runs of the same age only.
 - No request failed and no ECC error (corrected or uncorrected) was counted
   on any card during the runs in the table. What happened after 14 hours at
   the top of the curve is under
@@ -100,7 +102,7 @@ given card needs at a given temperature is the PMU firmware on the card.
 
 ```mermaid
 flowchart LR
-    subgraph before["nvdriver v0.2.0"]
+    subgraph before["nvdriver"]
         direction LR
         H1["host driver"] -- "writes the clock divider itself" --> C1["core clock<br/>capped at 1290 MHz"]
         V1["rail stays at boot voltage"] -.- C1
@@ -125,7 +127,7 @@ moves with die temperature. The NVIDIA driver does the same and then stops at
 The full description, with the evidence for each step, is in
 [docs/GV100_PMU_VF.md](docs/GV100_PMU_VF.md).
 
-## What this fork adds to nvdriver v0.2.0
+## What this fork adds to nvdriver
 
 - **The PMU's own voltage and clock control** for GV100: 22 object groups, a
   31-command start sequence, the V/F curve read back from the firmware, and a
@@ -148,9 +150,9 @@ The full description, with the evidence for each step, is in
 - **Read-only tools** for the PMU: seed capture, check and diff, and a tracer
   for the PMU command queues of the original driver.
 
-Everything else is nvdriver as released: see
-[README.upstream.md](README.upstream.md) for the driver itself, the supported
-GPUs and all other module parameters.
+Everything else is nvdriver, merged up to its master of 7 December 2026
+(`cf955f97`): see [README.upstream.md](README.upstream.md) for the driver
+itself, the supported GPUs and all other module parameters.
 
 ## Quick start (Tesla V100)
 
@@ -214,14 +216,25 @@ You need the NVIDIA driver installed once more, to capture the seeds.
 
 ## Before you run this on your cards
 
-- **The top of the curve did not hold overnight.** After 14 hours at the
-  1740 MHz target, the first request after an idle night ended in GPU page
-  faults; the service went down and could not load again until the driver
-  was reloaded. A bug in this fork had ended the voltage following on two
-  cards the evening before (fixed in v0.2.0-v100.3), so we cannot say whether
-  the clock or the bug was the cause. Until we can, our server runs
-  1710 / 1107 MHz (+11 %), where the rail sits 40 to 100 mV under the PMU's
-  ceiling. Do not use v0.2.0-v100.1 or .2.
+- **The service went down twice overnight, and the clock is not what the log
+  shows.** After 14 hours at the 1740 MHz target, the first request after an
+  idle night ended in GPU page faults; the service went down and could not
+  load again until the driver was reloaded. Two days later the same happened
+  at 1710 MHz, and that time the kernel log had the order of events: an
+  allocation of GPU memory was refused although enough was free (nvdriver
+  v0.2.0 hands out video memory in one piece only, and the cards were 93 to
+  97 % full), five seconds later came the page faults, and one second after
+  them the driver took the fault for a memory error and stepped the HBM2
+  clock down. nvdriver has changed both since
+  ([#243](https://github.com/nvdriver/nvdriver/issues/243),
+  [#260](https://github.com/nvdriver/nvdriver/issues/260)), and the fork has
+  those changes with its merge of 7 December 2026. The log of the first
+  night was gone before we looked, so we do not know that it began the same
+  way. Whether the merge ends the outages, and whether 1740 MHz holds
+  overnight, takes days to show; until then our server runs 1710 / 1107 MHz
+  (+11 %), where the rail sits 40 to 100 mV under the PMU's ceiling. Do not
+  use v0.2.0-v100.1 or .2: there a bug ended the voltage following of a card
+  for good.
 - **One failure costs a restart.** A PMU that receives a command it rejects
   halts, and then neither driver can use that card until the machine has been
   restarted. It happened once during development (a command was missing from
@@ -235,8 +248,9 @@ You need the NVIDIA driver installed once more, to capture the seeds.
   and hold 1722 to 1731 MHz instead of 1740. The fork will not go above it.
 - **HBM2 past 1107 MHz failed here.** At 1120.5 MHz one of our eight cards
   ran clean for about 25 minutes and then counted some 30,000 uncorrectable
-  ECC errors. The driver stepped every card back to the stock clock, as
-  designed, and the model had to be reloaded. 1107 MHz, the V100S factory
+  ECC errors. The driver stepped every card back to the stock clock (since
+  v0.2.0-v100.3 only the card that reports the errors), and the model had to
+  be reloaded. 1107 MHz, the V100S factory
   clock, ran without a single error. Watch the counters whatever you set:
   `nvidia-smi --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv`.
 - **Tested on one machine.** Eight V100-SXM2-32GB with one VBIOS, hours of
@@ -287,8 +301,9 @@ other hosts the steps are the same, we have not tested them.
 ## Credits and licence
 
 This is a fork of [nvdriver](https://github.com/nvdriver/nvdriver) by Eric
-Hartford and contributors, at release v0.2.0. All of the driver is their
-work; the V100 clock research it builds on is credited in
+Hartford and contributors, started from release v0.2.0 and merged up to their
+master of 7 December 2026. All of the driver is their work; the V100 clock
+research it builds on is credited in
 [README.upstream.md](README.upstream.md). The fork's changes are MIT-licensed
 like the original ([LICENSE](LICENSE)).
 
