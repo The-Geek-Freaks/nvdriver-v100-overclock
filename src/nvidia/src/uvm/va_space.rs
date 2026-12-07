@@ -16,6 +16,7 @@
 //! Not modelled: concurrency (the adapter serializes requests of one file, so
 //! `UVM_FD_INITIALIZING` and `NV_ERR_BUSY_RETRY` cannot occur), managed memory (a range
 //! created by `mmap` is tracked but never populated), tools, peer access, ATS.
+pub use super::channel_stop::{ChannelStop, TreeHold};
 use super::gpu_ops::Unavailable;
 use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, MappingAttributes};
 use super::status;
@@ -27,6 +28,31 @@ pub const PAGE_SIZE_4K: u64 = 0x1000;
 pub const MAX_GPUS: usize = 32;
 /// `UVM_GPU_CHANNEL_MAX_RESOURCES`.
 pub const MAX_CHANNEL_RESOURCES: usize = 13;
+/// Capacity `R` of the kernel's UVM file (`kernel/uvm_node.rs` `UvmFile`): ranges, external
+/// mappings and range groups each. The adapter `kvzalloc`s one file per open and refuses a
+/// file over 4 MiB (`uvm_node.c` `nv_rs_uvm_open`).
+pub const FILE_RANGES: usize = 16384;
+/// Capacity `C` of the kernel's UVM file: registered channels.
+pub const FILE_CHANNELS: usize = 1024;
+
+/// Test-only counts of the external-map and range entries a request examines.
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static MAP_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(crate) static RANGE_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+#[inline(always)]
+fn map_probe() {
+    #[cfg(test)]
+    MAP_PROBES.with(|probes| probes.set(probes.get() + 1));
+}
+#[inline(always)]
+fn range_probe() {
+    #[cfg(test)]
+    RANGE_PROBES.with(|probes| probes.set(probes.get() + 1));
+}
 /// `NV_PROCESSOR_UUID_CPU_DEFAULT` (`nvidia-uvm/nvCpuUuid.c:26-33`).
 pub const CPU_UUID: [u8; 16] = [
     0xa6, 0x5e, 0x0f, 0x4e, 0xd7, 0xd4, 0x7b, 0xa2, 0x50, 0x47, 0x41, 0x2c, 0x14, 0x2a, 0x77, 0x73,
@@ -88,11 +114,16 @@ pub struct GpuProperties {
     pub plc_supported: bool,
     /// Page sizes of the MMU mode (`hal->page_sizes()`), as a mask.
     pub page_sizes: u64,
+    /// `parent->scoped_atomics_supported` (`uvm_volta.c:91` true; `uvm_pascal.c:95` false).
+    pub scoped_atomics_supported: bool,
+    /// `parent->replayable_faults_supported` (`uvm_pascal.c:89` true; Maxwell false).
+    pub replayable_faults_supported: bool,
 }
 
 impl GpuProperties {
-    /// A Volta GPU without NUMA onlining (`uvm_volta.c`, `uvm_pascal_mmu.c`): 49 VA bits,
-    /// channel VAs below 1 << 40, no post-L2 compression, 4K, 64K and 2M pages.
+    /// A Volta+ GPU without NUMA onlining (`uvm_volta.c`, `uvm_pascal_mmu.c`): 49 VA bits,
+    /// channel VAs below 1 << 40, no post-L2 compression, 4K, 64K and 2M pages, scoped atomics
+    /// and replayable faults supported.
     pub const fn volta(id: u8, uuid: [u8; 16]) -> Self {
         Self {
             id,
@@ -103,7 +134,38 @@ impl GpuProperties {
             max_channel_va: 1 << 40,
             plc_supported: false,
             page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
+            scoped_atomics_supported: true,
+            replayable_faults_supported: true,
         }
+    }
+
+    /// Returns the streaming DMA address limit in bits (`40` for `GV11B`, `47` otherwise).
+    pub const fn dma_bits_for_arch(arch: u32) -> u8 {
+        match arch {
+            0x150 => 40,
+            _ => 47,
+        }
+    }
+
+    /// Architecture-aware UVM parent-GPU properties (`uvm_maxwell.c`, `uvm_pascal.c`,
+    /// `uvm_volta.c`): Pascal (`0x130`) supports replayable faults without scoped atomics,
+    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`0x140` GV100, `0x150`
+    /// GV11B Xavier, or unknown `0`) supports both.
+    pub const fn for_arch(id: u8, uuid: [u8; 16], arch: u32) -> Self {
+        let mut props = Self::volta(id, uuid);
+        match arch {
+            0x110 | 0x120 => {
+                props.scoped_atomics_supported = false;
+                props.replayable_faults_supported = false;
+            }
+            0x130 => {
+                props.scoped_atomics_supported = false;
+                props.replayable_faults_supported = true;
+            }
+            0x140 | 0x150 => {}
+            _ => {}
+        }
+        props
     }
 }
 
@@ -138,6 +200,56 @@ pub enum Protection {
     ReadWriteAtomic,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExternalHostMapFailure {
+    pub status: NvStatus,
+    pub stage: &'static core::ffi::CStr,
+    pub mapped_bytes: u64,
+}
+
+/// Fetch DMA addresses for up to 64 consecutive 4 KiB pages per batch. Write one
+/// PTE per page after a successful lookup. On failure, report the RM status and
+/// the bytes already mapped on this GPU for rollback and TLB invalidation.
+#[inline(never)]
+pub fn map_external_host_pages(
+    length: u64,
+    mut page_dma_batch: impl FnMut(u64, &mut [u64]) -> bool,
+    mut write_pte: impl FnMut(u64, u64) -> bool,
+) -> Result<(), ExternalHostMapFailure> {
+    if !length.is_multiple_of(PAGE_SIZE_4K) {
+        return Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        });
+    }
+    // Initialize the kernel stack buffer without emitting a bulk memset.
+    let mut dmas = [core::hint::black_box(0u64); 64];
+    let mut done = 0;
+    while done < length {
+        let count = ((length - done) / PAGE_SIZE_4K).min(dmas.len() as u64) as usize;
+        let batch = &mut dmas[..count];
+        if !page_dma_batch(done / PAGE_SIZE_4K, batch) {
+            return Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: done,
+            });
+        }
+        for &dma in batch.iter() {
+            if !write_pte(done, dma) {
+                return Err(ExternalHostMapFailure {
+                    status: status::NO_MEMORY,
+                    stage: c"host-pte",
+                    mapped_bytes: done,
+                });
+            }
+            done += PAGE_SIZE_4K;
+        }
+    }
+    Ok(())
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -162,6 +274,19 @@ pub trait Backend {
     /// `destroy_gpu_va_space`: `UnsetPageDirectory` if set, tree teardown,
     /// `AddressSpaceDestroy`.
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// A channel in the GPU VA space was not confirmed stopped ([`ChannelStop::Unconfirmed`])
+    /// and the GPU VA space stays registered: it is used as before, but from now on memory a
+    /// mapping in it may reach is not freed (`semaphore_pool_free` leaves the pool allocated)
+    /// until `keep_gpu_va_space` keeps it whole. Not in stock (see `channel_stop`).
+    fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// Instead of the teardown of a GPU VA space in which a channel was not confirmed
+    /// stopped ([`ChannelStop::Unconfirmed`]): no `UnsetPageDirectory`, unmap or free. The
+    /// page tree and every mapping in it stay, nothing finds or reuses the tree again, and
+    /// memory a mapping in it reaches is not freed while the mapping is there. Not in stock
+    /// (see `channel_stop`).
+    fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// The external map request needs a free bookkeeping slot on this GPU.
+    fn external_map_table_full(&mut self, _gpu: u8) {}
     /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
     /// of overlapping mappings: `DupMemory`, placement and size checks,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
@@ -224,8 +349,10 @@ pub trait Backend {
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
-    /// `uvm_user_channel_stop`: `StopChannel`.
-    fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
+    /// `uvm_user_channel_stop`: `StopChannel` with `immediate` =
+    /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
+    /// whether anything confirms that the channel stopped.
+    fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
@@ -248,7 +375,8 @@ pub trait Backend {
     ) -> Result<(), Unavailable>;
     /// `uvm_mem_map_cpu_user` from the `mmap` handler.
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable>;
-    /// `uvm_mem_free`.
+    /// `uvm_mem_free`. While a GPU VA space of the file is held or kept
+    /// (`hold_gpu_va_space`, `keep_gpu_va_space`), the pool stays allocated instead.
     fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable>;
     /// The page-table range and the single "SKED reflected" PTE of
     /// `uvm_map_sked_reflected_range`.
@@ -397,6 +525,17 @@ pub enum RangeKind {
     },
 }
 
+/// `uvm_api_range_type_t` (`uvm_policy.h` / `uvm_policy.c:59-106`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiRangeType {
+    /// Range is misaligned, overflows, contains gaps, or overlaps a non-managed UVM range.
+    Invalid,
+    /// Range is completely covered by contiguous `RangeKind::Managed` VA ranges.
+    Managed,
+    /// Valid page-aligned span with no overlapping UVM ranges on an ATS-enabled VA space.
+    Ats,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
     pub start: u64,
@@ -411,12 +550,27 @@ struct ExternalMap {
     gpu: u8,
     start: u64,
     end: u64,
+    /// nvidia_rs: the RM memory object mapped here (`hClient`, `hMemory`) and the offset in it of `start`,
+    /// for exporting a CUDA allocation as a dma-buf by its GPU virtual address.
+    client: u32,
+    object: u32,
+    offset: u64,
 }
+
+const NO_MAP: ExternalMap = ExternalMap {
+    gpu: 0,
+    start: 0,
+    end: 0,
+    client: 0,
+    object: 0,
+    offset: 0,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gpu {
     properties: GpuProperties,
     va_space: Option<u64>,
+    system_wide_atomics_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,8 +599,14 @@ pub enum MmState {
 pub struct VaSpace<const R: usize, const C: usize> {
     flags: u64,
     mm_state: MmState,
+    /// The ranges in `ranges[..range_count]`, all `Some`, sorted by start; they do not
+    /// overlap, so their ends are sorted too. Stock keeps them in a `uvm_range_tree_t`.
     ranges: [Option<Range>; R],
-    maps: [Option<ExternalMap>; R],
+    range_count: usize,
+    /// The external mappings in `maps[..map_count]`, sorted by `(gpu, start)`; those of one
+    /// GPU do not overlap. Stock keeps them in a `uvm_range_tree_t` per GPU and range.
+    maps: [ExternalMap; R],
+    map_count: usize,
     range_group_counter: u64,
     range_groups: [u64; R],
     range_group_prevent_migration: [bool; R],
@@ -460,6 +620,19 @@ pub struct VaSpace<const R: usize, const C: usize> {
     tools_notification_threshold: u32,
     tools_tracker_initialized: bool,
     tools_queue_active: [bool; 8],
+    /// `user_channel_stops_are_immediate` (580.178.04 `uvm_va_space.h:382`): the
+    /// `bImmediate` that `uvm_user_channel_stop` passes to `nvUvmInterfaceStopChannel`
+    /// (`uvm_user_channel.c:787-788`). The VA space is zero-allocated (`uvm_va_space.c:181`),
+    /// and only the `UVM_TEST_MAKE_CHANNEL_STOPS_IMMEDIATE` test ioctl sets it
+    /// (`uvm_test.c:86-92`). This module does not route that ioctl, so it stays false.
+    user_channel_stops_are_immediate: bool,
+    /// One bit per GPU id: its GPU VA space has a channel whose stop was not confirmed
+    /// ([`ChannelStop::Unconfirmed`]). Until that GPU VA space goes, its channels stay
+    /// registered and mapped and the backend holds the memory it may map
+    /// (`Backend::hold_gpu_va_space`), and then it is kept whole
+    /// (`Backend::keep_gpu_va_space`) instead of unmapped. Not in stock, which unmaps after
+    /// any stop (`channel_stop`).
+    unstopped_gpus: u32,
 }
 
 /// `uvm_api_range_invalid_aligned`.
@@ -495,12 +668,126 @@ fn can_address(environment: &Environment, gpu: &GpuProperties, address: u64, siz
 }
 
 impl<const R: usize, const C: usize> VaSpace<R, C> {
+    /// nvidia_rs: see `KernelFile::external_object`.
+    /// One UVM map call maps the same RM memory on every GPU it names, so all GPUs' entries agree; if two GPUs'
+    /// mappings of the range name different memory, the address is ambiguous and nothing is returned.
+    pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
+        let last = va.checked_add(len.checked_sub(1)?)?;
+        let mut found = None;
+        for gpu in 0..MAX_GPUS as u8 {
+            // The one mapping of this GPU that can hold `va`: the first that ends at or after it.
+            let Some(map) = self.maps[..self.map_count].get(self.map_lower(gpu, va)) else {
+                continue;
+            };
+            if map.gpu != gpu || map.start > va || last > map.end {
+                continue;
+            }
+            let this = (
+                map.client,
+                map.object,
+                map.offset.checked_add(va - map.start)?,
+            );
+            match found {
+                None => found = Some(this),
+                Some(other) if other != this => return None,
+                Some(_) => {}
+            }
+        }
+        found
+    }
+
+    /// Test-only: `(gpu, start, end, offset)` of each external mapping, in storage order.
+    #[cfg(test)]
+    pub(crate) fn external_maps(&self) -> std::vec::Vec<(u8, u64, u64, u64)> {
+        self.maps[..self.map_count]
+            .iter()
+            .map(|map| (map.gpu, map.start, map.end, map.offset))
+            .collect()
+    }
+
+    /// The index of the first mapping of `gpu` that ends at or after `address`, or of the
+    /// first entry past `gpu`'s mappings: a binary search, since the ends of one GPU's
+    /// mappings rise with their starts.
+    fn map_lower(&self, gpu: u8, address: u64) -> usize {
+        self.maps[..self.map_count].partition_point(|map| {
+            map_probe();
+            (map.gpu, map.end) < (gpu, address)
+        })
+    }
+
+    /// The indices `[first, last)` of `gpu`'s mappings inside `[base, end]`.
+    fn maps_within(&self, gpu: u8, base: u64, end: u64) -> (usize, usize) {
+        let mut first = self.map_lower(gpu, base);
+        if first < self.map_count && self.maps[first].gpu == gpu && self.maps[first].start < base {
+            first += 1;
+        }
+        let mut last = first;
+        while last < self.map_count && self.maps[last].gpu == gpu && self.maps[last].end <= end {
+            last += 1;
+        }
+        (first, last)
+    }
+
+    /// Stores `map` at `index`, moving the later entries up. The table has room.
+    fn insert_map(&mut self, index: usize, map: ExternalMap) {
+        let mut slot = self.map_count;
+        while slot > index {
+            // black_box on the index: keep the move a loop, not a `memmove` call the kernel
+            // audit rejects. The element itself moves in registers.
+            self.maps[slot] = self.maps[core::hint::black_box(slot - 1)];
+            slot -= 1;
+        }
+        self.maps[index] = map;
+        self.map_count += 1;
+    }
+
+    /// Drops the entries `[first, last)`, moving the later entries down.
+    fn remove_maps(&mut self, first: usize, last: usize) {
+        let gap = last - first;
+        if gap == 0 {
+            return;
+        }
+        for slot in last..self.map_count {
+            self.maps[slot - gap] = self.maps[core::hint::black_box(slot)];
+        }
+        self.map_count -= gap;
+    }
+
+    /// Unmaps through `token` (none: forget only) and drops `gpu`'s mappings inside
+    /// `[base, end]`, in address order. On a backend error the entries already unmapped are
+    /// dropped too, so the table stays sorted.
+    fn unmap_maps_within(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        token: Option<u64>,
+        base: u64,
+        end: u64,
+    ) -> Result<(), Unavailable> {
+        let (first, last) = self.maps_within(gpu, base, end);
+        if let Some(token) = token {
+            for index in first..last {
+                let map = self.maps[index];
+                if let Err(error) =
+                    backend.unmap_external(token, map.start, map.end - map.start + 1)
+                {
+                    self.remove_maps(first, index);
+                    return Err(error);
+                }
+            }
+        }
+        self.remove_maps(first, last);
+        Ok(())
+    }
+
     pub const fn new(flags: u64) -> Self {
         Self {
             flags,
             mm_state: MmState::Uninitialized,
             ranges: [None; R],
-            maps: [None; R],
+            range_count: 0,
+            maps: [NO_MAP; R],
+            map_count: 0,
             range_group_counter: 0,
             range_groups: [0; R],
             range_group_prevent_migration: [false; R],
@@ -514,6 +801,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             tools_notification_threshold: 1,
             tools_tracker_initialized: false,
             tools_queue_active: [false; 8],
+            user_channel_stops_are_immediate: false,
+            unstopped_gpus: 0,
         }
     }
 
@@ -523,40 +812,97 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     pub fn ranges(&self) -> impl Iterator<Item = &Range> {
-        self.ranges.iter().flatten()
+        self.ranges[..self.range_count].iter().flatten()
     }
 
     pub fn registered_channels(&self) -> usize {
         self.channels.iter().flatten().count()
     }
 
+    /// The index of the first range that ends at or after `address`: a binary search.
+    fn range_lower(&self, address: u64) -> usize {
+        self.ranges[..self.range_count].partition_point(|range| {
+            range_probe();
+            range.is_some_and(|r| r.end < address)
+        })
+    }
+
     /// `uvm_va_range_find`: the range containing `address`.
     fn find(&self, address: u64) -> Option<usize> {
-        self.ranges
-            .iter()
-            .position(|range| range.is_some_and(|r| r.start <= address && address <= r.end))
+        let index = self.range_lower(address);
+        match self.ranges[..self.range_count].get(index) {
+            Some(Some(range)) if range.start <= address => Some(index),
+            _ => None,
+        }
     }
 
     /// `uvm_va_space_iter_first`: the lowest range intersecting [start, end].
     fn first_in(&self, start: u64, end: u64) -> Option<Range> {
-        self.ranges
-            .iter()
-            .flatten()
-            .filter(|range| range.start <= end && start <= range.end)
-            .min_by_key(|range| range.start)
-            .copied()
+        match self.ranges[..self.range_count].get(self.range_lower(start)) {
+            Some(Some(range)) if range.start <= end => Some(*range),
+            _ => None,
+        }
     }
 
     /// Allocation of the range object, then `uvm_range_tree_add`.
     fn insert(&mut self, start: u64, end: u64, kind: RangeKind) -> Result<usize, NvStatus> {
-        let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+        if self.range_count == R {
             return Err(status::NO_MEMORY);
-        };
-        if self.first_in(start, end).is_some() {
+        }
+        let index = self.range_lower(start);
+        if self.ranges[..self.range_count]
+            .get(index)
+            .is_some_and(|range| range.is_some_and(|r| r.start <= end))
+        {
             return Err(status::UVM_ADDRESS_IN_USE);
         }
-        self.ranges[slot] = Some(Range { start, end, kind });
-        Ok(slot)
+        self.insert_range(index, Range { start, end, kind });
+        Ok(index)
+    }
+
+    /// Stores `range` at `index`, moving the later ranges up. The table has room, and
+    /// `range` sorts at `index`.
+    fn insert_range(&mut self, index: usize, range: Range) {
+        let mut slot = self.range_count;
+        while slot > index {
+            // black_box on the index: keep the move a loop, not a `memmove` call the kernel
+            // audit rejects. The element itself moves in registers.
+            self.ranges[slot] = self.ranges[core::hint::black_box(slot - 1)];
+            slot -= 1;
+        }
+        self.ranges[index] = Some(range);
+        self.range_count += 1;
+    }
+
+    /// Drops the range at `index`, moving the later ranges down.
+    fn remove_range(&mut self, index: usize) {
+        for slot in index + 1..self.range_count {
+            self.ranges[slot - 1] = self.ranges[core::hint::black_box(slot)];
+        }
+        self.range_count -= 1;
+        self.ranges[self.range_count] = None;
+    }
+
+    /// Drops every managed range of the VMA at `vma_base`, in one pass.
+    fn remove_vma_ranges(&mut self, vma_base: u64) {
+        let mut kept = 0;
+        for slot in 0..self.range_count {
+            let range = self.ranges[slot];
+            if !matches!(
+                range,
+                Some(Range {
+                    kind: RangeKind::Managed { vma_base: base, .. },
+                    ..
+                }) if base == vma_base
+            ) {
+                self.ranges[kept] = core::hint::black_box(range);
+                kept += 1;
+            }
+        }
+        for slot in kept..self.range_count {
+            self.ranges[slot] = None;
+        }
+        self.range_count = kept;
     }
 
     /// `uvm_va_space_get_gpu_by_uuid`.
@@ -602,7 +948,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Some(idx) => {
                 self.range_groups[idx] = 0;
                 self.range_group_prevent_migration[idx] = false;
-                for range in self.ranges.iter_mut().flatten() {
+                for range in self.ranges[..self.range_count].iter_mut().flatten() {
                     if let RangeKind::Managed { policy, .. } = &mut range.kind {
                         if policy.range_group_id == id {
                             policy.range_group_id = 0;
@@ -638,33 +984,118 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_set_range_group` (`uvm_range_group.c:300`).
-    fn set_range_group(&mut self, block: &[u8]) -> NvStatus {
-        let base = get64(block, 0);
-        let length = get64(block, 8);
-        let group_id = get64(block, 16);
+    ///
+    /// Layout (`uvm_ioctl.h`, `UVM_SET_RANGE_GROUP_PARAMS`):
+    /// - `+0x00`: `rangeGroupId` (`u64`)
+    /// - `+0x08`: `requestedBase` (`u64`)
+    /// - `+0x10`: `length` (`u64`)
+    /// - `+0x18`: `rmStatus` (`NV_STATUS`)
+    fn set_range_group(
+        &mut self,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> Result<NvStatus, Unavailable> {
+        let group_id = get64(block, 0);
+        let base = get64(block, 8);
+        let length = get64(block, 16);
         if range_invalid(base, length, 0x1000) {
-            return status::INVALID_ADDRESS;
+            return Ok(status::INVALID_ADDRESS);
         }
-        if group_id != 0 && !self.range_groups.contains(&group_id) {
-            return status::OBJECT_NOT_FOUND;
-        }
-        // Only managed VA ranges can be placed in a range group; external/semaphore/sked
-        // ranges fail with NV_ERR_INVALID_ADDRESS (uvm_range_group.c:343).
+        let migratable = if group_id == 0 {
+            true
+        } else {
+            let Some(idx) = self.range_groups.iter().position(|id| *id == group_id) else {
+                return Ok(status::OBJECT_NOT_FOUND);
+            };
+            !self.range_group_prevent_migration[idx]
+        };
+        // Only contiguous managed VA ranges can be placed in a range group; external/semaphore/
+        // sked ranges fail with NV_ERR_INVALID_ADDRESS (uvm_range_group.c:343).
         if !self.is_managed_range(base, length) {
-            return status::INVALID_ADDRESS;
+            return Ok(status::INVALID_ADDRESS);
         }
         let end = base + length - 1;
-        if let Err(st) = self.split_managed_span(base, end, |p| p.range_group_id != group_id) {
-            return st;
+        // If the desired range group is not migratable, every overlapping managed range must
+        // already have a preferred location (uvm_range_group.c:330-340).
+        if !migratable {
+            for range in self.ranges[..self.range_count].iter().flatten() {
+                if range.start <= end && base <= range.end {
+                    let RangeKind::Managed { policy, .. } = &range.kind else {
+                        return Ok(status::INVALID_ADDRESS);
+                    };
+                    if policy.preferred_location.is_none() {
+                        return Ok(status::INVALID_ADDRESS);
+                    }
+                }
+            }
         }
-        for range in self.ranges.iter_mut().flatten() {
+        if let Err(st) =
+            self.split_managed_span(base, end, |p| !migratable || p.range_group_id != group_id)
+        {
+            return Ok(st);
+        }
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
             if range.start >= base && range.end <= end {
                 if let RangeKind::Managed { policy, .. } = &mut range.kind {
                     policy.range_group_id = group_id;
                 }
             }
         }
-        status::OK
+        // Non-migratable range group: migrate overlapping managed ranges to their preferred
+        // location (`uvm_range_group.c:359-367`).
+        if !migratable {
+            for i in 0..self.range_count {
+                let Some(range) = self.ranges[i] else {
+                    continue;
+                };
+                if range.start < base || range.end > end {
+                    continue;
+                }
+                let RangeKind::Managed { policy, .. } = range.kind else {
+                    continue;
+                };
+                let Some(pref) = policy.preferred_location else {
+                    continue;
+                };
+                let start = range.start;
+                let len = range.end - range.start + 1;
+                let migrated = match pref {
+                    ProcessorId::Gpu(gpu_id) => {
+                        if let Some(token) = self
+                            .gpus
+                            .iter()
+                            .flatten()
+                            .find(|g| g.properties.id == gpu_id)
+                            .and_then(|g| g.va_space)
+                        {
+                            let st = backend.managed_prefetch_gpu(token, start, len)?;
+                            if st != status::OK {
+                                return Ok(st);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    ProcessorId::Cpu => {
+                        for gpu in self.gpus.iter().flatten() {
+                            if let Some(token) = gpu.va_space {
+                                backend.managed_unmap_gpu(token, start, len)?;
+                            }
+                        }
+                        true
+                    }
+                };
+                if migrated {
+                    if let Some(r) = self.ranges[i].as_mut() {
+                        if let RangeKind::Managed { policy, .. } = &mut r.kind {
+                            policy.last_prefetch = Some(pref);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(status::OK)
     }
 
     fn peer_pair_bit(a: u8, b: u8) -> Option<(usize, u64)> {
@@ -734,12 +1165,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             backend.release_gpu(properties.id)?;
             return Ok(status::INVALID_DEVICE);
         }
+        let system_wide_atomics_enabled =
+            properties.replayable_faults_supported && !properties.scoped_atomics_supported;
         self.gpus[slot] = Some(Gpu {
             properties,
             va_space: None,
+            system_wide_atomics_enabled,
         });
         // uvm_va_range_register_gpu: only semaphore pools act.
-        for index in 0..R {
+        for index in 0..self.range_count {
             let Some(Range {
                 start,
                 kind: RangeKind::SemaphorePool { .. },
@@ -776,7 +1210,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             self.remove_gpu_va_space(backend, id)?;
         }
         self.gpus[usize::from(id)] = None;
-        for range in self.ranges.iter_mut().flatten() {
+        // uvm_va_space_unregister_gpu (`uvm_va_space.c:1072`): disable peer access for all peers.
+        for other in 0..MAX_GPUS as u8 {
+            if let Some((word, mask)) = Self::peer_pair_bit(id, other) {
+                self.enabled_peers[word] &= !mask;
+            }
+        }
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
             match &mut range.kind {
                 RangeKind::SemaphorePool {
                     read_write,
@@ -856,7 +1296,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ..gpu
         });
         // uvm_va_range_add_gpu_va_space: semaphore pools appear in the GPU VA space.
-        for index in 0..R {
+        for index in 0..self.range_count {
             let Some(range) = self.ranges[index] else {
                 continue;
             };
@@ -906,6 +1346,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `gpu_va_space_stop_all_channels` and `remove_gpu_va_space` with its deferred frees.
+    /// When a channel of the GPU VA space was not confirmed stopped, now or before
+    /// (`unstopped_gpus`), the bookkeeping goes the same way but nothing is unmapped,
+    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`).
     fn remove_gpu_va_space(
         &mut self,
         backend: &mut impl Backend,
@@ -914,42 +1357,50 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some(token) = self.gpu_va_space(gpu) else {
             return Ok(());
         };
-        for channel in self
-            .channels
-            .iter()
-            .flatten()
-            .filter(|channel| channel.gpu == gpu)
-        {
-            backend.stop_channel(channel.token)?;
+        for index in 0..C {
+            let Some(channel) = self.channels[index]
+                .as_ref()
+                .filter(|channel| channel.gpu == gpu)
+                .map(|channel| channel.token)
+            else {
+                continue;
+            };
+            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
+            if stop == ChannelStop::Unconfirmed {
+                self.hold_unstopped(backend, gpu)?;
+            }
         }
+        let keep = self.unstopped_gpus >> gpu & 1 != 0;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
             {
-                self.detach_channel(backend, index)?;
+                self.detach_channel(backend, index, keep)?;
             }
         }
-        for entry in self.maps.iter_mut() {
-            if let Some(map) = entry.filter(|map| map.gpu == gpu) {
-                backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-                *entry = None;
-            }
-        }
-        for range in self.ranges.iter_mut().flatten() {
+        self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
                 RangeKind::SkedReflected { gpu: owner } if *owner == Some(gpu) => {
-                    backend.unmap_sked_reflected(token, range.start, length)?;
+                    if !keep {
+                        backend.unmap_sked_reflected(token, range.start, length)?;
+                    }
                     *owner = None;
                 }
-                RangeKind::SemaphorePool { .. } => {
+                RangeKind::SemaphorePool { .. } if !keep => {
                     backend.semaphore_pool_unmap_user(range.start, token)?;
                 }
                 _ => {}
             }
         }
-        backend.destroy_gpu_va_space(token)?;
+        if keep {
+            self.unstopped_gpus &= !(1 << gpu);
+            backend.keep_gpu_va_space(token)?;
+        } else {
+            backend.destroy_gpu_va_space(token)?;
+        }
         if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
@@ -1038,42 +1489,71 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
             let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
             if split_status != status::OK {
+                if split_status == status::NO_MEMORY {
+                    backend.external_map_table_full(gpu.id);
+                }
                 result = split_status;
                 break;
             }
-            let Some(slot) = self.maps.iter().position(Option::is_none) else {
+            if self.map_count == R {
+                backend.external_map_table_full(gpu.id);
                 result = status::NO_MEMORY;
                 break;
-            };
+            }
             result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
             if result != status::OK {
                 break;
             }
-            self.maps[slot] = Some(ExternalMap {
-                gpu: gpu.id,
-                start: base,
-                end,
-            });
+            // `[base, end]` of this GPU is free now, so this keeps the order.
+            let index = self.map_lower(gpu.id, base);
+            self.insert_map(
+                index,
+                ExternalMap {
+                    gpu: gpu.id,
+                    start: base,
+                    end,
+                    client: memory.client,
+                    object: memory.object,
+                    offset,
+                },
+            );
             mapped |= 1 << gpu.id;
         }
         if result != status::OK {
             // Tear down only the mappings this call created.
-            for slot in 0..R {
-                let Some(map) = self.maps[slot].filter(|map| {
-                    mapped >> map.gpu & 1 != 0 && map.start >= base && map.end <= end
-                }) else {
-                    continue;
-                };
-                if let Some(token) = self.gpu_va_space(map.gpu) {
-                    backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+            for gpu in 0..MAX_GPUS as u8 {
+                if mapped >> gpu & 1 != 0 {
+                    let token = self.gpu_va_space(gpu);
+                    self.unmap_maps_within(backend, gpu, token, base, end)?;
                 }
-                self.maps[slot] = None;
             }
         }
         Ok(result)
     }
 
     /// `uvm_api_free` -> `uvm_free`.
+    /// 615's `uvm_free(va_space, base)` (uvm_va_range.c): `UVM_FREE_PARAMS` lost `length`; no range check on the
+    /// argument, the range must start at `base` (INVALID_ADDRESS otherwise) and goes whole. The types and their
+    /// teardown are those of 580's (a dma-buf range, new in 615, does not exist here).
+    fn free_615(
+        &mut self,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> Result<NvStatus, Unavailable> {
+        let base = get64(block, 0);
+        let Some(range) = self.find(base).and_then(|index| self.ranges[index]) else {
+            return Ok(status::INVALID_ADDRESS);
+        };
+        if range.start != base {
+            return Ok(status::INVALID_ADDRESS);
+        }
+        let length = range.end - range.start + 1;
+        let mut legacy = [0u8; 16];
+        put64(&mut legacy, 0, base);
+        put64(&mut legacy, 8, length);
+        self.free(backend, &legacy)
+    }
+
     fn free(&mut self, backend: &mut impl Backend, block: &[u8]) -> Result<NvStatus, Unavailable> {
         let (base, length) = (get64(block, 0), get64(block, 8));
         if range_invalid(base, length, PAGE_SIZE_4K) {
@@ -1090,16 +1570,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         match range.kind {
             RangeKind::External => {
-                for slot in 0..R {
-                    let Some(map) = self.maps[slot]
-                        .filter(|map| map.start >= range.start && map.end <= range.end)
-                    else {
-                        continue;
-                    };
-                    if let Some(token) = self.gpu_va_space(map.gpu) {
-                        backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-                    }
-                    self.maps[slot] = None;
+                for gpu in 0..MAX_GPUS as u8 {
+                    let token = self.gpu_va_space(gpu);
+                    self.unmap_maps_within(backend, gpu, token, range.start, range.end)?;
                 }
             }
             // The user mapping must be gone before the pool can be freed.
@@ -1116,7 +1589,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 return Ok(status::INVALID_ADDRESS)
             }
         }
-        self.ranges[index] = None;
+        self.remove_range(index);
         Ok(status::OK)
     }
 
@@ -1131,52 +1604,54 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         base: u64,
         end: u64,
     ) -> Result<NvStatus, Unavailable> {
-        for slot in 0..R {
-            let Some(map) = self.maps[slot]
-                .filter(|map| map.gpu == gpu_id && map.start <= end && base <= map.end)
-            else {
-                continue;
-            };
-            let unmap_start = map.start.max(base);
-            let unmap_end = map.end.min(end);
-            let unmap_len = unmap_end - unmap_start + 1;
-            if map.start < base && map.end > end {
-                // Hole punched in the middle: keep [map.start, base - 1] and [end + 1, map.end].
-                let Some(free_slot) = self.maps.iter().position(Option::is_none) else {
-                    return Ok(status::NO_MEMORY);
-                };
-                backend.unmap_external(token, unmap_start, unmap_len)?;
-                self.maps[slot] = Some(ExternalMap {
-                    gpu: gpu_id,
-                    start: map.start,
-                    end: base - 1,
-                });
-                self.maps[free_slot] = Some(ExternalMap {
-                    gpu: gpu_id,
-                    start: end + 1,
-                    end: map.end,
-                });
-            } else if map.start < base {
-                // Trim right tail: keep [map.start, base - 1].
-                backend.unmap_external(token, unmap_start, unmap_len)?;
-                self.maps[slot] = Some(ExternalMap {
-                    gpu: gpu_id,
-                    start: map.start,
-                    end: base - 1,
-                });
-            } else if map.end > end {
-                // Trim left head: keep [end + 1, map.end].
-                backend.unmap_external(token, unmap_start, unmap_len)?;
-                self.maps[slot] = Some(ExternalMap {
-                    gpu: gpu_id,
-                    start: end + 1,
-                    end: map.end,
-                });
-            } else {
-                // Fully covered by [base, end].
-                backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-                self.maps[slot] = None;
+        let first = self.map_lower(gpu_id, base);
+        let mut last = first;
+        while last < self.map_count && self.maps[last].gpu == gpu_id && self.maps[last].start <= end
+        {
+            last += 1;
+        }
+        if first == last {
+            return Ok(status::OK);
+        }
+        let head = self.maps[first];
+        if head.start < base && head.end > end {
+            // Hole punched in the middle: keep [head.start, base - 1] and [end + 1, head.end].
+            if self.map_count == R {
+                return Ok(status::NO_MEMORY);
             }
+            backend.unmap_external(token, base, end - base + 1)?;
+            self.maps[first].end = base - 1;
+            self.insert_map(
+                first + 1,
+                ExternalMap {
+                    start: end + 1,
+                    // saturating: a bogus offset from user space then fails the export's bounds check
+                    offset: head.offset.saturating_add(end + 1 - head.start),
+                    ..head
+                },
+            );
+            return Ok(status::OK);
+        }
+        let mut whole = first;
+        if head.start < base {
+            // Trim right tail: keep [head.start, base - 1].
+            backend.unmap_external(token, base, head.end - base + 1)?;
+            self.maps[first].end = base - 1;
+            whole += 1;
+        }
+        // Mappings fully covered by [base, end], then a tail that runs past `end`.
+        let tail = self.maps[last - 1];
+        let trim_tail = tail.end > end && last > whole;
+        self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
+        if trim_tail {
+            // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
+            backend.unmap_external(token, tail.start, end - tail.start + 1)?;
+            self.maps[whole] = ExternalMap {
+                start: end + 1,
+                end: tail.end,
+                offset: tail.offset.saturating_add(end + 1 - tail.start),
+                ..tail
+            };
         }
         Ok(status::OK)
     }
@@ -1250,7 +1725,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let result = backend.map_sked_reflected(token, base, length)?;
         if result != status::OK {
-            self.ranges[index] = None;
+            self.remove_range(index);
         }
         Ok(result)
     }
@@ -1285,18 +1760,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let attributes = MappingAttributes::read(block, 0x10 + ioctl::ATTRIBUTES_SIZE * entry);
             // uvm_mem_translate_gpu_attributes: types first, then the GPU.
             if attributes.mapping_type > 3 || attributes.caching_type > 2 {
-                self.ranges[index] = None;
+                self.remove_range(index);
                 return Ok(status::INVALID_ARGUMENT);
             }
             let Some(gpu) = self.gpu_by_uuid(&attributes.gpu_uuid) else {
-                self.ranges[index] = None;
+                self.remove_range(index);
                 return Ok(status::INVALID_DEVICE);
             };
             let bit = 1u32 << gpu.properties.id;
             if attributes.caching_type == 2 {
                 // At most one GPU may cache the pool.
                 if owner.is_some() {
-                    self.ranges[index] = None;
+                    self.remove_range(index);
                     return Ok(status::INVALID_ARGUMENT);
                 }
                 owner = Some(gpu.properties.id);
@@ -1324,7 +1799,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.ranges[index] = Some(range);
         let mut result = backend.semaphore_pool_alloc(base, length)?;
         if result != status::OK {
-            self.ranges[index] = None;
+            self.remove_range(index);
             return Ok(result);
         }
         // for_each_va_space_gpu: kernel mapping, then the user mapping where a GPU VA
@@ -1344,7 +1819,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if result != status::OK {
             backend.semaphore_pool_free(base)?;
-            self.ranges[index] = None;
+            self.remove_range(index);
         }
         Ok(result)
     }
@@ -1522,7 +1997,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         end: u64,
     ) -> Result<(u64, bool), NvStatus> {
         if info.tsg.is_some() {
-            for range in self.ranges.iter_mut().flatten() {
+            for range in self.ranges[..self.range_count].iter_mut().flatten() {
                 if let RangeKind::Channel {
                     gpu: owner,
                     ref_count,
@@ -1596,7 +2071,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         range.end - range.start + 1,
                     )?;
                 }
-                self.ranges[index] = None;
+                self.remove_range(index);
             } else {
                 self.ranges[index] = Some(range);
             }
@@ -1604,10 +2079,27 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(())
     }
 
+    /// Records that a channel in the GPU VA space of `gpu` was not confirmed stopped
+    /// ([`ChannelStop::Unconfirmed`]), as soon as the stop returns: from then on the channels
+    /// of that GPU VA space stay registered and mapped (`unregister_channel`), the backend
+    /// frees no memory a mapping in it may reach (`Backend::hold_gpu_va_space`), and when it
+    /// goes it is kept whole (`remove_gpu_va_space`). A channel is registered only in a
+    /// registered GPU VA space and is detached before that goes, so there is one.
+    fn hold_unstopped(&mut self, backend: &mut impl Backend, gpu: u8) -> Result<(), Unavailable> {
+        self.unstopped_gpus |= 1 << gpu;
+        match self.gpu_va_space(gpu) {
+            Some(token) => backend.hold_gpu_va_space(token),
+            None => Ok(()),
+        }
+    }
+
+    /// Drops the channel and its references on its resource ranges. With `keep` (its GPU VA
+    /// space is kept whole, `remove_gpu_va_space`) nothing is unmapped or released.
     fn detach_channel(
         &mut self,
         backend: &mut impl Backend,
         index: usize,
+        keep: bool,
     ) -> Result<(), Unavailable> {
         let Some((token, gpu, count)) = self.channels[index]
             .as_ref()
@@ -1628,19 +2120,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             *ref_count -= 1;
             if *ref_count == 0 {
-                if let Some(va_token) = self.gpu_va_space(gpu) {
+                if let Some(va_token) = self.gpu_va_space(gpu).filter(|_| !keep) {
                     backend.unmap_channel_resource(
                         va_token,
                         range.start,
                         range.end - range.start + 1,
                     )?;
                 }
-                self.ranges[range_idx] = None;
+                self.remove_range(range_idx);
             } else {
                 self.ranges[range_idx] = Some(range);
             }
         }
         self.channels[index] = None;
+        if keep {
+            return Ok(());
+        }
         backend.release_channel(token)
     }
 
@@ -1650,7 +2145,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
-        let (client, object) = (get32(block, 0x10), get32(block, 0x14));
+        // UVM_UNREGISTER_CHANNEL_PARAMS: 580 { gpuUuid, hClient +0x10, hChannel +0x14 }, 615 { hClient, hChannel }
+        // (the UUID was never read); the handler is the same in both (uvm_unregister_channel)
+        let at = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc {
+            0
+        } else {
+            0x10
+        };
+        let (client, object) = (get32(block, at), get32(block, at + 4));
         let Some(index) = self.channels.iter().position(|channel| {
             channel
                 .as_ref()
@@ -1659,19 +2161,56 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::INVALID_CHANNEL);
         };
         if let Some(channel) = self.channels[index].as_ref() {
-            backend.stop_channel(channel.token)?;
+            let gpu = channel.gpu;
+            let stop =
+                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            if stop == ChannelStop::Unconfirmed {
+                self.hold_unstopped(backend, gpu)?;
+            }
+            if self.unstopped_gpus >> gpu & 1 != 0 {
+                // The channel, or another one in this GPU VA space, may still run: it stays
+                // registered and mapped until the GPU VA space goes (`remove_gpu_va_space`).
+                // NV_OK as in stock, whose `uvm_unregister_channel` gets no stop status.
+                return Ok(status::OK);
+            }
         }
-        self.detach_channel(backend, index)?;
+        self.detach_channel(backend, index, false)?;
         Ok(status::OK)
     }
 
-    /// `uvm_api_range_type_check` (`uvm_policy.c:66-109`): true iff `[base, base + length - 1]`
-    /// is valid, page-aligned, and completely covered by contiguous `RangeKind::Managed` ranges.
-    fn is_managed_range(&self, base: u64, length: u64) -> bool {
+    /// `uvm_api_range_type_check` (`uvm_policy.c:59-106`): classifies `[base, base + length - 1]`
+    /// as `Invalid`, `Managed` (completely covered by contiguous `RangeKind::Managed` ranges),
+    /// or `Ats` (valid page-aligned span with no overlapping UVM VA ranges when ATS is enabled).
+    pub fn uvm_api_range_type_check(
+        &self,
+        base: u64,
+        length: u64,
+        ats_enabled: bool,
+    ) -> ApiRangeType {
         if range_invalid(base, length, 0x1000) {
-            return false;
+            return ApiRangeType::Invalid;
         }
-        self.is_managed_byte_range(base, length)
+        if self.is_managed_byte_range(base, length) {
+            return ApiRangeType::Managed;
+        }
+        let Some(last) = base.checked_add(length - 1) else {
+            return ApiRangeType::Invalid;
+        };
+        let has_overlap = self.ranges[..self.range_count]
+            .iter()
+            .flatten()
+            .any(|r| r.start <= last && base <= r.end);
+        if !has_overlap && ats_enabled {
+            ApiRangeType::Ats
+        } else {
+            ApiRangeType::Invalid
+        }
+    }
+
+    /// True iff `[base, base + length - 1]` is valid, page-aligned, and completely covered
+    /// by contiguous `RangeKind::Managed` ranges.
+    fn is_managed_range(&self, base: u64, length: u64) -> bool {
+        self.uvm_api_range_type_check(base, length, false) == ApiRangeType::Managed
     }
 
     /// True iff `[base, base + length - 1]` (non-empty, no overflow) is completely covered
@@ -1722,19 +2261,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }) = self.ranges[idx]
             {
                 if start < base && needs_split(&policy) {
-                    let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+                    if self.range_count == R {
                         return Err(status::NO_MEMORY);
-                    };
+                    }
                     self.ranges[idx] = Some(Range {
                         start,
                         end: base - 1,
                         kind: RangeKind::Managed { vma_base, policy },
                     });
-                    self.ranges[slot] = Some(Range {
-                        start: base,
-                        end: r_end,
-                        kind: RangeKind::Managed { vma_base, policy },
-                    });
+                    self.insert_range(
+                        idx + 1,
+                        Range {
+                            start: base,
+                            end: r_end,
+                            kind: RangeKind::Managed { vma_base, policy },
+                        },
+                    );
                 }
             }
         }
@@ -1747,19 +2289,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }) = self.ranges[idx]
             {
                 if r_end > end && needs_split(&policy) {
-                    let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+                    if self.range_count == R {
                         return Err(status::NO_MEMORY);
-                    };
+                    }
                     self.ranges[idx] = Some(Range {
                         start,
                         end,
                         kind: RangeKind::Managed { vma_base, policy },
                     });
-                    self.ranges[slot] = Some(Range {
-                        start: end + 1,
-                        end: r_end,
-                        kind: RangeKind::Managed { vma_base, policy },
-                    });
+                    self.insert_range(
+                        idx + 1,
+                        Range {
+                            start: end + 1,
+                            end: r_end,
+                            kind: RangeKind::Managed { vma_base, policy },
+                        },
+                    );
                 }
             }
         }
@@ -1796,7 +2341,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }) {
             return st;
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
             if range.start >= base && range.end <= end {
                 if let RangeKind::Managed { policy, .. } = &mut range.kind {
                     policy.preferred_location = Some(loc);
@@ -1819,7 +2364,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Err(st) = self.split_managed_span(base, end, |p| p.preferred_location.is_some()) {
             return st;
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
             if range.start >= base && range.end <= end {
                 if let RangeKind::Managed { policy, .. } = &mut range.kind {
                     policy.preferred_location = None;
@@ -1847,7 +2392,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Err(st) = self.split_managed_span(base, end, |p| p.read_duplication != new_policy) {
             return st;
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
             if range.start >= base && range.end <= end {
                 if let RangeKind::Managed { policy, .. } = &mut range.kind {
                     policy.read_duplication = new_policy;
@@ -1888,7 +2433,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         {
             return Ok(st);
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
             if range.start < base || range.end > end {
                 continue;
             }
@@ -1984,7 +2529,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 }
             }
-            for range in self.ranges.iter_mut().flatten() {
+            for range in self.ranges[..self.range_count].iter_mut().flatten() {
                 if range.start <= end && base <= range.end {
                     if let RangeKind::Managed { policy, .. } = &mut range.kind {
                         policy.last_prefetch = Some(dest_proc);
@@ -2024,7 +2569,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Some((props, _)) => ProcessorId::Gpu(props.id),
             None => ProcessorId::Cpu,
         };
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let RangeKind::Managed { policy, .. } = &mut range.kind else {
                 continue;
             };
@@ -2057,7 +2602,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for gpu in 0..MAX_GPUS as u8 {
             self.remove_gpu_va_space(backend, gpu)?;
         }
-        for entry in self.ranges.iter_mut() {
+        for entry in self.ranges[..self.range_count].iter_mut() {
             match *entry {
                 Some(Range {
                     start,
@@ -2077,11 +2622,38 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             *entry = None;
         }
+        self.range_count = 0;
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
             if entry.take().is_some() {
                 backend.release_gpu(gpu as u8)?;
             }
         }
+        for map in self.maps.iter_mut() {
+            *map = core::hint::black_box(NO_MAP);
+        }
+        self.map_count = 0;
+        for word in self.enabled_peers.iter_mut() {
+            *word = core::hint::black_box(0);
+        }
+        for slot in self.range_groups.iter_mut() {
+            *slot = core::hint::black_box(0);
+        }
+        for flag in self.range_group_prevent_migration.iter_mut() {
+            *flag = core::hint::black_box(false);
+        }
+        for active in self.tools_queue_active.iter_mut() {
+            *active = core::hint::black_box(false);
+        }
+        self.flags = 0;
+        self.unstopped_gpus = 0;
+        self.mm_state = MmState::Uninitialized;
+        self.range_group_counter = 0;
+        self.mps_server_id = 0;
+        self.mps_client_server_id = 0;
+        self.tools_event_mask = 0;
+        self.tools_counter_mask = 0;
+        self.tools_notification_threshold = 1;
+        self.tools_tracker_initialized = false;
         Ok(())
     }
 }
@@ -2173,6 +2745,11 @@ impl<const R: usize, const C: usize> File<R, C> {
         Self::Uninitialized
     }
 
+    /// nvidia_rs: see `KernelFile::external_object`.
+    pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
+        self.va_space()?.external_object(va, len)
+    }
+
     pub fn va_space(&self) -> Option<&VaSpace<R, C>> {
         match self {
             Self::VaSpace(va_space) => Some(va_space),
@@ -2231,7 +2808,7 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_ioctl`: `block` is the parameter block the adapter copied in, exactly
-    /// `ioctl::route_of(command).size` bytes, and is copied back whatever the status.
+    /// `ioctl::route_active(command).size` bytes, and is copied back whatever the status.
     /// `mm_target` is consulted by `UVM_MM_INITIALIZE` only (the file named by the `uvmFd`
     /// word at offset 0). Returns what the system call returns: 0 or a negative errno.
     pub fn ioctl(
@@ -2246,7 +2823,7 @@ impl<const R: usize, const C: usize> File<R, C> {
             return Ok(0);
         }
         // uvm_test_ioctl without uvm_enable_builtin_tests.
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = ioctl::route_active(command) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2297,8 +2874,8 @@ impl<const R: usize, const C: usize> File<R, C> {
         if va_space.mm_enabled(environment) && !same_mm {
             return Ok(-errno::EOPNOTSUPP);
         }
-        // UVM mappings require offset == VA, shared and writable.
-        if start != offset || !shared_rw {
+        // UVM mappings require non-empty VMA, offset == VA, shared and writable.
+        if end <= start || start != offset || !shared_rw {
             return Ok(-errno::EINVAL);
         }
         // uvm_va_range_create_mmap, then the ranges that expect an mmap of their extent.
@@ -2313,7 +2890,7 @@ impl<const R: usize, const C: usize> File<R, C> {
             Ok(idx) => {
                 let st = backend.managed_map_cpu_gpu(start, end - start)?;
                 if st != status::OK {
-                    va_space.ranges[idx] = None;
+                    va_space.remove_range(idx);
                 }
                 st
             }
@@ -2355,17 +2932,7 @@ impl<const R: usize, const C: usize> File<R, C> {
                 ..
             }) => {
                 let base = *vma_base;
-                for slot in va_space.ranges.iter_mut() {
-                    if matches!(
-                        slot,
-                        Some(Range {
-                            kind: RangeKind::Managed { vma_base: vb, .. },
-                            ..
-                        }) if *vb == base
-                    ) {
-                        *slot = None;
-                    }
-                }
+                va_space.remove_vma_ranges(base);
             }
             _ => {}
         }
@@ -2397,6 +2964,15 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         }
     }
 
+    /// nvidia_rs: the RM memory object behind `[va, va + len)`, which must lie inside one external mapping:
+    /// `(hClient, hMemory, offset of va in it)`. None when this file is not a VA space or nothing covers it.
+    pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
+        if !self.is_va_space() {
+            return None;
+        }
+        self.va_space.external_object(va, len)
+    }
+
     pub fn is_va_space(&self) -> bool {
         self.kind == 1
     }
@@ -2413,7 +2989,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = ioctl::route_active(command) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2504,7 +3080,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if self.va_space.mm_enabled(environment) && !same_mm {
             return Ok(-errno::EOPNOTSUPP);
         }
-        if start != offset || !shared_rw {
+        if end <= start || start != offset || !shared_rw {
             return Ok(-errno::EINVAL);
         }
         let result = match self.va_space.insert(
@@ -2518,7 +3094,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             Ok(idx) => {
                 let st = backend.managed_map_cpu_gpu(start, end - start)?;
                 if st != status::OK {
-                    self.va_space.ranges[idx] = None;
+                    self.va_space.remove_range(idx);
                 }
                 st
             }
@@ -2560,17 +3136,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             }) => {
                 let base = *vma_base;
                 let _ = backend.managed_unmap(base);
-                for slot in self.va_space.ranges.iter_mut() {
-                    if matches!(
-                        slot,
-                        Some(Range {
-                            kind: RangeKind::Managed { vma_base: vb, .. },
-                            ..
-                        }) if *vb == base
-                    ) {
-                        *slot = None;
-                    }
-                }
+                self.va_space.remove_vma_ranges(base);
             }
             _ => {}
         }
@@ -2599,7 +3165,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         command: u32,
         block: &mut [u8],
     ) -> Result<NvStatus, Unavailable> {
+        let r615 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc;
         Ok(match command {
+            // 615.71.09: the session/counter/event-queue commands (new layouts) and the residency and dma-buf
+            // commands are not ported; their blocks are routed at the 615 sizes and answered NOT_SUPPORTED
+            0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
+            ioctl::UVM_FREE if r615 => self.free_615(backend, block)?,
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
                 // uvm_va_space_pageable_mem_access_supported.
                 block[0] = u8::from(self.mm_enabled(environment) && environment.pageable_memory);
@@ -2616,11 +3187,28 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS | ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS => {
-                // uvm_policy.c:963: Volta+ sets scoped_atomics_supported = true -> NOT_SUPPORTED.
-                if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
-                    status::INVALID_DEVICE
+                // uvm_policy.c:963 `system_wide_atomics_set()`: returns NOT_SUPPORTED when the
+                // GPU supports scoped atomics (Volta+) or lacks replayable faults (Maxwell);
+                // Pascal (`scoped_atomics_supported = false`, `replayable_faults_supported = true`)
+                // toggles `system_wide_atomics_enabled` and returns OK (#349).
+                let target_uuid = uuid(block, 0);
+                if let Some(gpu) = self
+                    .gpus
+                    .iter_mut()
+                    .flatten()
+                    .find(|g| g.properties.uuid == target_uuid)
+                {
+                    if gpu.properties.scoped_atomics_supported
+                        || !gpu.properties.replayable_faults_supported
+                    {
+                        status::NOT_SUPPORTED
+                    } else {
+                        gpu.system_wide_atomics_enabled =
+                            command == ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS;
+                        status::OK
+                    }
                 } else {
-                    status::NOT_SUPPORTED
+                    status::INVALID_DEVICE
                 }
             }
             ioctl::UVM_TOOLS_FLUSH_EVENTS
@@ -2630,7 +3218,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_UNREGISTER_GPU => self.unregister_gpu(backend, block)?,
             ioctl::UVM_CREATE_RANGE_GROUP => self.create_range_group(block),
             ioctl::UVM_DESTROY_RANGE_GROUP => self.destroy_range_group(block),
-            ioctl::UVM_SET_RANGE_GROUP => self.set_range_group(block),
+            ioctl::UVM_SET_RANGE_GROUP => self.set_range_group(backend, block)?,
             ioctl::UVM_PREVENT_MIGRATION_RANGE_GROUPS => {
                 self.set_range_groups_migration_policy(block, false)
             }
@@ -2658,6 +3246,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if flags != 0 && flags != 1 {
                     status::INVALID_ARGUMENT
                 } else if self.is_managed_range(base, length) {
+                    if flags == 1 {
+                        for gpu in self.gpus.iter().flatten() {
+                            if let Some(token) = gpu.va_space {
+                                backend.managed_unmap_gpu(token, base, length)?;
+                            }
+                        }
+                    }
                     status::OK
                 } else {
                     status::INVALID_ADDRESS

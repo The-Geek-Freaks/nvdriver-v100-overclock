@@ -293,6 +293,24 @@ static void *must_sym(void *h, const char *name) {
     return p;
 }
 
+static void *must_malloc(size_t bytes) {
+    void *p = malloc(bytes ? bytes : 1);
+    if (!p) {
+        fprintf(stderr, "malloc(%zu) failed\n", bytes);
+        exit(2);
+    }
+    return p;
+}
+
+static void *must_calloc(size_t nmemb, size_t size) {
+    void *p = calloc(nmemb ? nmemb : 1, size ? size : 1);
+    if (!p) {
+        fprintf(stderr, "calloc(%zu, %zu) failed\n", nmemb, size);
+        exit(2);
+    }
+    return p;
+}
+
 static uint32_t expected_word(uint32_t seed, uint32_t i) {
     /* Same formula verified by native_hello.sm70.cubin:
      * check native-hello output or run with seed and compare against stock nvidia! */
@@ -302,6 +320,20 @@ static uint32_t expected_word(uint32_t seed, uint32_t i) {
 static void host_func_cb(void *userData) {
     uint32_t *flag = (uint32_t *)userData;
     *flag = 0x5A5A1234u;
+}
+
+/* Select a CUDA device by PCI BDF ("0000:b3:00.0") or ordinal ("dev:0", for SoC/platform GPUs). */
+static CUresult select_cuda_device(void *clib, CUdevice *out, const char *selector) {
+    if (strncmp(selector, "dev:", 4) == 0) {
+        char *end = NULL;
+        long ord = strtol(selector + 4, &end, 10);
+        CUresult (*c_ord)(CUdevice *, int) = dlsym(clib, "cuDeviceGet");
+        if (!c_ord || !end || end == selector + 4 || *end != '\0' || ord < 0 || ord > 1024)
+            return 1;
+        return c_ord(out, (int)ord);
+    }
+    CUresult (*c_bdf)(CUdevice *, const char *) = dlsym(clib, "cuDeviceGetByPCIBusId");
+    return c_bdf ? c_bdf(out, selector) : 1;
 }
 
 int main(int argc, char **argv) {
@@ -333,7 +365,6 @@ int main(int argc, char **argv) {
                 void *clib = dlopen("libcuda.so.1", RTLD_NOW);
                 if (clib) {
                     CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
-                    CUresult (*c_dev)(CUdevice *, const char *) = dlsym(clib, "cuDeviceGetByPCIBusId");
                     CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
                     CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
                     CUresult (*c_open)(CUdeviceptr *, CUipcMemHandle_local, unsigned int) = dlsym(clib, "cuIpcOpenMemHandle_v2");
@@ -346,7 +377,7 @@ int main(int argc, char **argv) {
                     CUresult (*c_sync)(void) = dlsym(clib, "cuCtxSynchronize");
                     CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; CUevent ie = NULL; uint32_t v = 0;
                     CUresult r_init = c_init ? c_init(0) : -1;
-                    CUresult r_dev = (r_init == 0 && c_dev) ? c_dev(&d, bdf) : -1;
+                    CUresult r_dev = (r_init == 0) ? select_cuda_device(clib, &d, bdf) : -1;
                     CUresult r_cc = (r_dev == 0 && c_cc) ? c_cc(&c, 0, d) : -1;
                     CUresult r_ev = (r_cc == 0 && c_eopen) ? c_eopen(&ie, eh) : -1;
                     if (r_ev == 0 && c_esync) r_ev = c_esync(ie);
@@ -373,7 +404,6 @@ int main(int argc, char **argv) {
             void *clib = dlopen("libcuda.so.1", RTLD_NOW);
             if (!clib) _exit(10);
             CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
-            CUresult (*c_dev)(CUdevice *, const char *) = dlsym(clib, "cuDeviceGetByPCIBusId");
             CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
             CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
             CUresult (*c_ma)(CUdeviceptr *, size_t) = dlsym(clib, "cuMemAlloc_v2");
@@ -382,7 +412,7 @@ int main(int argc, char **argv) {
             CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
             CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; uint32_t v = 0;
             if (!c_init || c_init(0) != 0) _exit(11);
-            if (!c_dev || c_dev(&d, bdf) != 0) _exit(12);
+            if (select_cuda_device(clib, &d, bdf) != 0) _exit(12);
             if (!c_cc || c_cc(&c, 0, d) != 0) _exit(13);
             if (!c_ma || c_ma(&p, 4096) != 0) _exit(14);
             if (!c_ms || c_ms(p, 0x13579BDFu, 1024) != 0) _exit(15);
@@ -405,7 +435,6 @@ int main(int argc, char **argv) {
 
     CUresult (*cuInit)(unsigned int) = must_sym(lib, "cuInit");
     CUresult (*cuDriverGetVersion)(int *) = must_sym(lib, "cuDriverGetVersion");
-    CUresult (*cuDeviceGetByPCIBusId)(CUdevice *, const char *) = must_sym(lib, "cuDeviceGetByPCIBusId");
     CUresult (*cuDeviceGetName)(char *, int, CUdevice) = must_sym(lib, "cuDeviceGetName");
     CUresult (*cuDeviceTotalMem)(size_t *, CUdevice) = must_sym(lib, "cuDeviceTotalMem_v2");
     CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice) = must_sym(lib, "cuDeviceGetAttribute");
@@ -585,7 +614,12 @@ int main(int argc, char **argv) {
     CHECK(cuDriverGetVersion(&drv_ver));
 
     CUdevice dev = 0;
-    CHECK(cuDeviceGetByPCIBusId(&dev, bdf));
+    CHECK(select_cuda_device(lib, &dev, bdf));
+
+    int is_integrated = 0;
+    int concurrent_managed = 1;
+    (void)cuDeviceGetAttribute(&is_integrated, 18 /* CU_DEVICE_ATTRIBUTE_INTEGRATED */, dev);
+    (void)cuDeviceGetAttribute(&concurrent_managed, 89 /* CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS */, dev);
 
     char name[128] = {0};
     CHECK(cuDeviceGetName(name, sizeof(name), dev));
@@ -636,7 +670,7 @@ int main(int argc, char **argv) {
     CUdeviceptr d_buf = 0;
     CHECK(cuMemAlloc(&d_buf, nwords * sizeof(uint32_t)));
     CHECK(cuMemsetD32(d_buf, 0xA55A1234u, nwords));
-    uint32_t *h_out = calloc(nwords, sizeof(uint32_t));
+    uint32_t *h_out = must_calloc(nwords, sizeof(uint32_t));
     CHECK(cuMemcpyDtoH(h_out, d_buf, nwords * sizeof(uint32_t)));
     int memset_ok = 1;
     for (size_t i = 0; i < nwords; i++) {
@@ -1031,6 +1065,7 @@ int main(int argc, char **argv) {
     uint32_t cublas_batched_digest = 0;
     int cublas_ok = 0;
     void *cublas = dlopen("libcublas.so.11", RTLD_NOW);
+    if (!cublas) cublas = dlopen("libcublas.so.12", RTLD_NOW);
     if (cublas) {
         typedef void *cublasHandle_t;
         int (*cublasCreate)(cublasHandle_t *) = must_sym(cublas, "cublasCreate_v2");
@@ -1050,7 +1085,7 @@ int main(int argc, char **argv) {
         CHECK(cublasCreate(&bh));
         const int M = 256;
         size_t mat_bytes = (size_t)M * M * sizeof(float);
-        float *hA = malloc(mat_bytes), *hB = malloc(mat_bytes), *hC = calloc(M * M, sizeof(float));
+        float *hA = must_malloc(mat_bytes), *hB = must_malloc(mat_bytes), *hC = must_calloc((size_t)M * M, sizeof(float));
         for (int i = 0; i < M * M; i++) {
             hA[i] = (float)((i % 17) - 8) * 0.25f;
             hB[i] = (float)(((i * 3) % 13) - 6) * 0.25f;
@@ -1088,8 +1123,8 @@ int main(int argc, char **argv) {
         const int TM = 128;
         size_t h16_bytes = (size_t)TM * TM * sizeof(uint16_t);
         size_t f32_bytes = (size_t)TM * TM * sizeof(float);
-        uint16_t *h16 = malloc(h16_bytes);
-        float *hTC = calloc(TM * TM, sizeof(float));
+        uint16_t *h16 = must_malloc(h16_bytes);
+        float *hTC = must_calloc((size_t)TM * TM, sizeof(float));
         for (int i = 0; i < TM * TM; i++) h16[i] = 0x3c00u; /* IEEE 754 binary16 1.0 */
         CUdeviceptr dTA = 0, dTB = 0, dTC = 0;
         CHECK(cuMemAlloc(&dTA, h16_bytes));
@@ -1123,7 +1158,7 @@ int main(int argc, char **argv) {
         const int BM = 64, BATCH = 8;
         size_t b_elems = (size_t)BATCH * BM * BM;
         size_t b_bytes = b_elems * sizeof(float);
-        float *hbA = malloc(b_bytes), *hbB = malloc(b_bytes), *hbC = calloc(b_elems, sizeof(float));
+        float *hbA = must_malloc(b_bytes), *hbB = must_malloc(b_bytes), *hbC = must_calloc(b_elems, sizeof(float));
         for (size_t i = 0; i < b_elems; i++) {
             hbA[i] = 1.0f;
             hbB[i] = (float)((i / (BM * BM)) + 1);
@@ -1169,6 +1204,7 @@ int main(int argc, char **argv) {
     int cufft_ok = 0;
     int cufft2d_ok = 0;
     void *cufft = dlopen("libcufft.so.10", RTLD_NOW);
+    if (!cufft) cufft = dlopen("libcufft.so.11", RTLD_NOW);
     if (cufft) {
         typedef int cufftHandle;
         int (*cufftPlan1d)(cufftHandle *, int, int, int) = must_sym(cufft, "cufftPlan1d");
@@ -1177,7 +1213,7 @@ int main(int argc, char **argv) {
         int (*cufftDestroy)(cufftHandle) = must_sym(cufft, "cufftDestroy");
         const int FN = 1024;
         size_t fbytes = (size_t)FN * 2 * sizeof(float);
-        float *h_in = malloc(fbytes), *h_fwd = calloc((size_t)FN * 2, sizeof(float)), *h_inv = calloc((size_t)FN * 2, sizeof(float));
+        float *h_in = must_malloc(fbytes), *h_fwd = must_calloc((size_t)FN * 2, sizeof(float)), *h_inv = must_calloc((size_t)FN * 2, sizeof(float));
         for (int i = 0; i < FN; i++) {
             h_in[2 * i]     = (float)((i % 16) - 8) * 0.25f;
             h_in[2 * i + 1] = (float)(((i * 5) % 11) - 5) * 0.25f;
@@ -1213,7 +1249,7 @@ int main(int argc, char **argv) {
         /* 2D 64x64 C2C FFT forward + inverse round-trip */
         const int NX = 64, NY = 64, N2 = NX * NY;
         size_t f2bytes = (size_t)N2 * 2 * sizeof(float);
-        float *h2_in = malloc(f2bytes), *h2_fwd = calloc((size_t)N2 * 2, sizeof(float)), *h2_inv = calloc((size_t)N2 * 2, sizeof(float));
+        float *h2_in = must_malloc(f2bytes), *h2_fwd = must_calloc((size_t)N2 * 2, sizeof(float)), *h2_inv = must_calloc((size_t)N2 * 2, sizeof(float));
         for (int i = 0; i < N2; i++) {
             h2_in[2 * i]     = (float)((i % 13) - 6) * 0.25f;
             h2_in[2 * i + 1] = (float)(((i * 7) % 9) - 4) * 0.25f;
@@ -1259,7 +1295,7 @@ int main(int argc, char **argv) {
         int (*curandDestroyGenerator)(curandGenerator_t) = must_sym(curand, "curandDestroyGenerator");
         const size_t RN = 4096;
         size_t rbytes = RN * sizeof(float);
-        float *h_rng = calloc(RN, sizeof(float));
+        float *h_rng = must_calloc(RN, sizeof(float));
         CUdeviceptr d_rng = 0;
         CHECK(cuMemAlloc(&d_rng, rbytes));
         curandGenerator_t gen = NULL;
@@ -1291,6 +1327,7 @@ int main(int argc, char **argv) {
     uint32_t cublaslt_digest = 0;
     int cublaslt_ok = 0;
     void *cublaslt = dlopen("libcublasLt.so.11", RTLD_NOW);
+    if (!cublaslt) cublaslt = dlopen("libcublasLt.so.12", RTLD_NOW);
     if (cublaslt) {
         typedef void *cublasLtHandle_t;
         typedef void *cublasLtMatmulDesc_t;
@@ -1309,7 +1346,7 @@ int main(int argc, char **argv) {
                         const void *, void *, size_t, CUstream) = must_sym(cublaslt, "cublasLtMatmul");
         const int LM = 128;
         size_t lbytes = (size_t)LM * LM * sizeof(float);
-        float *hlA = malloc(lbytes), *hlB = malloc(lbytes), *hlC = calloc((size_t)LM * LM, sizeof(float));
+        float *hlA = must_malloc(lbytes), *hlB = must_malloc(lbytes), *hlC = must_calloc((size_t)LM * LM, sizeof(float));
         for (int i = 0; i < LM * LM; i++) {
             hlA[i] = 1.0f;
             hlB[i] = 2.0f;
@@ -1364,7 +1401,8 @@ int main(int argc, char **argv) {
     memset(uuid_bytes, 0, sizeof(uuid_bytes));
     CHECK(cuDeviceGetUuid(uuid_bytes, dev));
     char uuid_hex[33];
-    for (int i = 0; i < 16; i++) sprintf(uuid_hex + i * 2, "%02x", uuid_bytes[i]);
+    for (int i = 0; i < 16; i++)
+        snprintf(uuid_hex + i * 2, sizeof(uuid_hex) - (size_t)(i * 2), "%02x", uuid_bytes[i]);
     uuid_hex[32] = '\0';
 
     unsigned int ptr_mem_type = 0;
@@ -1445,10 +1483,12 @@ int main(int argc, char **argv) {
             }
             /* Expected total: 64 blocks * 256 threads * (avg tid 127.5 + avg cta 31.5 + 7) = 16384 * 166 = 2719744 */
             uvm_managed_ok = (uptr[0] == 2719744u);
-            CHECK(cuMemAdvise(d_uvm, 65536, 3 /* CU_MEM_ADVISE_SET_PREFERRED_LOCATION */, dev));
-            CHECK(cuMemAdvise(d_uvm, 65536, 5 /* CU_MEM_ADVISE_SET_ACCESSED_BY */, dev));
-            CHECK(cuMemPrefetchAsync(d_uvm, 65536, dev, stream));
-            CHECK(cuStreamSynchronize(stream));
+            if (concurrent_managed) {
+                CHECK(cuMemAdvise(d_uvm, 65536, 3 /* CU_MEM_ADVISE_SET_PREFERRED_LOCATION */, dev));
+                CHECK(cuMemAdvise(d_uvm, 65536, 5 /* CU_MEM_ADVISE_SET_ACCESSED_BY */, dev));
+                CHECK(cuMemPrefetchAsync(d_uvm, 65536, dev, stream));
+                CHECK(cuStreamSynchronize(stream));
+            }
             CHECK(cuMemFree(d_uvm));
         } else {
             fprintf(stderr, "uvm_managed_alloc_status=%d\n", ur);
@@ -1643,6 +1683,7 @@ int main(int argc, char **argv) {
     /* 1ac (v17+v18): Concurrent Multi-Process CUDA + CUDA IPC Memory & Event Handles */
     int mp_ipc_ok = 0;
     int ipc_event_ok = 0;
+    int ipc_unsupported = 0;
     if (ipc_pid > 0) {
         CUdeviceptr d_ipc = 0;
         CHECK(cuMemAlloc(&d_ipc, 4096));
@@ -1665,6 +1706,9 @@ int main(int argc, char **argv) {
                     ipc_event_ok = (child_st == 0);
                 }
             }
+        } else if (is_integrated && (ir == 0 || ir == 801) && (er == 0 || er == 801)) {
+            ipc_unsupported = 1;
+            fprintf(stderr, "cuIpcGetHandle_unsupported_on_integrated_gpu mem=%d ev=%d\n", ir, er);
         } else {
             fprintf(stderr, "cuIpcGetHandle_status mem=%d ev=%d\n", ir, er);
         }
@@ -1750,6 +1794,7 @@ int main(int argc, char **argv) {
     int nvrtc_ok = 0;
     uint32_t nvrtc_digest = 0;
     void *nvrtc = dlopen("libnvrtc.so.11.2", RTLD_NOW);
+    if (!nvrtc) nvrtc = dlopen("libnvrtc.so.12", RTLD_NOW);
     if (nvrtc) {
         typedef void *nvrtcProgram;
         int (*nvrtcCreateProgram)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *) =
@@ -1764,13 +1809,18 @@ int main(int argc, char **argv) {
             "  if (i < n) y[i] = a * x[i] + y[i];\n"
             "}\n";
         nvrtcProgram prog = NULL;
-        const char *opts[] = {"--gpu-architecture=compute_70"};
+        const char *cuda_arch = getenv("NV_RS_CUDA_ARCH");
+        char arch_opt[64];
+        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=%s",
+                 (cuda_arch && *cuda_arch) ? cuda_arch : "compute_70");
+        const char *opts[] = {arch_opt};
         CHECK(nvrtcCreateProgram(&prog, src, "saxpy.cu", 0, NULL, NULL));
         CHECK(nvrtcCompileProgram(prog, 1, opts));
         size_t ptx_sz = 0;
         CHECK(nvrtcGetPTXSize(prog, &ptx_sz));
-        char *ptx = malloc(ptx_sz + 1);
+        char *ptx = must_malloc(ptx_sz + 1);
         CHECK(nvrtcGetPTX(prog, ptx));
+        ptx[ptx_sz] = '\0';
         CHECK(nvrtcDestroyProgram(&prog));
         CUmodule nmod = NULL;
         CUfunction nfn = NULL;
@@ -1807,6 +1857,7 @@ int main(int argc, char **argv) {
     int cusparse_ok = 0;
     uint32_t cusparse_digest = 0;
     void *cusparse = dlopen("libcusparse.so.11", RTLD_NOW);
+    if (!cusparse) cusparse = dlopen("libcusparse.so.12", RTLD_NOW);
     if (cusparse) {
         typedef void *cusparseHandle_t;
         typedef void *cusparseSpMatDescr_t;
@@ -1984,7 +2035,7 @@ int main(int argc, char **argv) {
                   mp_ok && ptr_attr_ok && event_query_ok &&
                   host_func_ok && host_reg_ok && addr_range_ok && ctx_func_attr_ok && uvm_managed_ok &&
                   global_sym_ok && tex2d_ok && surf3d_ok && stream_memop_ok &&
-                  graph_mem_ok && mp_ipc_ok && ipc_event_ok && cufft2d_ok && graph_child_ok && multi_ctx_ok &&
+                  graph_mem_ok && (ipc_unsupported || (mp_ipc_ok && ipc_event_ok)) && cufft2d_ok && graph_child_ok && multi_ctx_ok &&
                   nvrtc_ok && cusparse_ok && cusolver_ok &&
                   ctx_stack_ok && ctx2_ok && primary_ctx_ok);
     printf("{\"passed\":%s,\"driver_version\":%d,\"device_name\":\"%s\",\"uuid\":\"%s\",\"total_mem\":%zu,",
@@ -2011,7 +2062,8 @@ int main(int argc, char **argv) {
            "\"global_sym_digest\":\"0x%08x\",\"tex2d_digest\":\"0x%08x\",\"surf3d_digest\":\"0x%08x\",\"graph_mem_digest\":\"0x%08x\","
            "\"graph_child_digest\":\"0x%08x\",\"multi_ctx_digest\":\"0x%08x\",\"nvrtc_digest\":\"0x%08x\",\"cusparse_digest\":\"0x%08x\",\"cusolver_digest\":\"0x%08x\","
            "\"fn_max_threads\":%d,\"fn_num_regs\":%d,\"prio_lo\":%d,\"prio_hi\":%d,\"occ_blocks\":%d,"
-           "\"err_oom\":%d,\"err_inv_attr\":%d,\"err_free0\":%d,",
+           "\"err_oom\":%d,\"err_inv_attr\":%d,\"err_free0\":%d,"
+           "\"concurrent_managed_access\":%d,\"uvm_advise_prefetch_skipped\":%s,\"ipc_unsupported\":%s,",
            memset_ok ? "true" : "false",
            h2d_d2h_ok ? "true" : "false",
            d2d_16m_ok ? "true" : "false",
@@ -2057,7 +2109,10 @@ int main(int argc, char **argv) {
            global_sym_digest, tex2d_digest, surf3d_digest, graph_mem_digest,
            graph_child_digest, multi_ctx_digest, nvrtc_digest, cusparse_digest, cusolver_digest,
            fn_max_threads, fn_num_regs, prio_lo, prio_hi, occ_blocks,
-           err_oom, err_inv_attr, err_free0);
+           err_oom, err_inv_attr, err_free0,
+           concurrent_managed,
+           concurrent_managed ? "false" : "true",
+           ipc_unsupported ? "true" : "false");
     printf("\"kernel_digests\":[\"0x%08x\",\"0x%08x\",\"0x%08x\",\"0x%08x\"]}\n",
            digests[0], digests[1], digests[2], digests[3]);
     return all_ok ? 0 : 1;

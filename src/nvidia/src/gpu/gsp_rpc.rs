@@ -29,6 +29,8 @@ pub const NV_PGSP_QUEUE_HEAD_0: u32 = 0x0011_0c00;
 pub const NV_PGSP_CMDQ_TAIL_0: u32 = 0x0011_0c04;
 /// `NV_PGSP_MSGQ_HEAD(0)` BAR0 status-queue head register (`_nv034199rm`, stride 8, count 8 `[A]`).
 pub const NV_PGSP_QUEUE_TAIL_0: u32 = 0x0011_0c80;
+/// Canonical alias for `NV_PGSP_MSGQ_HEAD(0)` (`0x110c80`).
+pub const NV_PGSP_MSGQ_HEAD_0: u32 = 0x0011_0c80;
 /// `NV_PGSP_MSGQ_TAIL(0)` BAR0 status-queue tail register (`_nv034199rm`, stride 8, count 8 `[A]`).
 pub const NV_PGSP_MSGQ_TAIL_0: u32 = 0x0011_0c84;
 /// Maximum GSP queue count verified in `_nv041429rm` (`queue_id < 8`).
@@ -93,6 +95,15 @@ pub const MSG_ELEM_HDR_620_NO_ENC: usize = 0x18;
 pub const MSG_ELEM_HDR_620_WITH_ENC: usize = 0x28;
 /// `GSP_MSG_QUEUE_ELEMENT_ENCRYPTION_OFFSET` (`+0x20`, start of encrypted region).
 pub const MSG_ELEM_620_ENC_OFFSET: usize = 0x20;
+/// `queueElementSizeMax` (`RM_PAGE_SIZE * 16`, `gspMsgQueueInit` in `message_queue_cpu.c`): one queue
+/// element is at most 64 KiB.
+pub const MSG_ELEM_MAX_BYTES: usize = 0x1_0000;
+/// Largest `rpc_message_header_v.length` a plaintext 620 element carries: `gspMsgQueueGetMaxRpcSize`
+/// with `GSP_MSG_QUEUE_ELEMENT_SIZE_NO_ENCRYPTION` (`0x10000 - 0x18 = 0xffe8`).
+pub const RPC_MAX_LENGTH_620: usize = MSG_ELEM_MAX_BYTES - MSG_ELEM_HDR_620_NO_ENC;
+/// Largest RPC an encrypted 620 element carries (`0x10000 - 0x28 = 0xffd8`): `GspMsgQueueSendCommand`
+/// compares `queueElementHdrSize + size` against `queueElementSizeMax` for the header size in use.
+pub const RPC_MAX_LENGTH_620_ENCRYPTED: usize = MSG_ELEM_MAX_BYTES - MSG_ELEM_HDR_620_WITH_ENC;
 /// `sizeof(GMCAPI_HEADER)` (`0x28` = 40 bytes: `command`, `size`, `sequence`, `union`, `reserved[5]`).
 pub const GMCAPI_HEADER_BYTES: usize = 0x28;
 pub const GMCAPI_HEADER_COMMAND_ID_MASK: u32 = 0x00ff_ffff;
@@ -517,7 +528,12 @@ pub fn pack_message_620(
         MSG_ELEM_HDR_620_NO_ENC
     };
     let rpc_len = rpc.length as usize;
-    if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len) {
+    let rpc_max = if encrypted {
+        RPC_MAX_LENGTH_620_ENCRYPTED
+    } else {
+        RPC_MAX_LENGTH_620
+    };
+    if !(RPC_HEADER_BYTES..=rpc_max).contains(&rpc_len) {
         return Err(Error::BadLength);
     }
     if rpc_len != RPC_HEADER_BYTES + payload.len() {
@@ -601,7 +617,12 @@ pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeade
     ]) as usize;
     let rpc = RpcHeader::decode(&frame[hdr_bytes..])?;
     let rpc_len = rpc.length as usize;
-    if !(RPC_HEADER_BYTES..=RPC_MAX_LENGTH).contains(&rpc_len) || rpc_len > nvdm_size {
+    let rpc_max = if encrypted {
+        RPC_MAX_LENGTH_620_ENCRYPTED
+    } else {
+        RPC_MAX_LENGTH_620
+    };
+    if !(RPC_HEADER_BYTES..=rpc_max).contains(&rpc_len) || rpc_len > nvdm_size {
         return Err(Error::BadLength);
     }
     let total = hdr_bytes.checked_add(rpc_len).ok_or(Error::BadLength)?;
@@ -637,7 +658,9 @@ impl QueueRing {
         if self.pages <= 1 {
             return 0;
         }
-        let used = (self.write_ptr.wrapping_add(self.pages) - self.read_ptr) % self.pages;
+        let w = self.write_ptr % self.pages;
+        let r = self.read_ptr % self.pages;
+        let used = if w >= r { w - r } else { self.pages - r + w };
         self.pages - 1 - used
     }
 
@@ -646,15 +669,16 @@ impl QueueRing {
         if elem_pages == 0 || elem_pages > self.free_pages() {
             return Err(Error::QueueFull);
         }
-        let start = self.write_ptr;
-        self.write_ptr = (self.write_ptr + elem_pages) % self.pages;
+        let start = self.write_ptr % self.pages;
+        self.write_ptr = ((start as u64 + elem_pages as u64) % self.pages as u64) as u32;
         Ok(start)
     }
 
     /// Advances `read_ptr` by `elem_pages` after consuming a message.
     pub fn consume(&mut self, elem_pages: u32) {
         if self.pages != 0 {
-            self.read_ptr = (self.read_ptr + elem_pages) % self.pages;
+            let r = self.read_ptr % self.pages;
+            self.read_ptr = ((r as u64 + elem_pages as u64) % self.pages as u64) as u32;
         }
     }
 }
@@ -1108,29 +1132,34 @@ impl UnloadingGuestDriverPayload {
 }
 
 /// Compact representation of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`,
-/// `_nv054780rm` `[A]`, wire size `0x3a8` bytes).
+/// matching 580 `GspSystemInfo` in `open-gpu-kernel-modules` `gsp_static_config.h:172-226`
+/// and `ga10x_gsp::write_system_info`, wire size `0x3a8` bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GspSetSystemInfo {
-    pub gpu_phys_addr: u64,              // +0x00 (RPC +0x20)
-    pub gpu_phys_fb_addr: u64,           // +0x08 (RPC +0x28)
-    pub gpu_phys_inst_addr: u64,         // +0x10 (RPC +0x30)
-    pub gpu_phys_io_addr: u64,           // +0x18 (RPC +0x38)
-    pub nv_domain_bus_device_func: u64,  // +0x20 (RPC +0x40)
-    pub sim_access_buf_phys_addr: u64,   // +0x28 (RPC +0x48)
-    pub notify_op_shared_surf_addr: u64, // +0x30 (RPC +0x50)
-    pub pcie_power_control_value: u64,   // +0x38 (RPC +0x58)
-    pub pcie_config_bdf: u64,            // +0x40 (RPC +0x60)
-    pub os_tick_freq: u64,               // +0x48 (RPC +0x68)
-    pub max_user_va: u64,                // +0x50..+0x58 (RPC +0x70..+0x78)
-    pub pci_vendor_device_id: u32,       // +0x58 (RPC +0x78)
-    pub pci_sub_id: u32,                 // +0x5c (RPC +0x7c)
-    pub pci_rev_id: u32,                 // +0x60 (RPC +0x80)
-    pub pcie_power_control_present: u32, // +0x64 (RPC +0x84)
-    pub is_passthru: bool,               // +0x68 (RPC +0x88)
-    pub chip_flags: u32,                 // +0x344 (RPC +0x364)
-    pub pci_domain: u16,                 // +0x348 (RPC +0x368)
-    pub gsp_log_timestamp_freq: u64,     // +0x350 (RPC +0x370)
-    pub os_wall_clock_ns: u64,           // +0x398 (RPC +0x3b8)
+    pub gpu_phys_addr: u64,                    // +0x00 (`gpuPhysAddr`)
+    pub gpu_phys_fb_addr: u64,                 // +0x08 (`gpuPhysFbAddr`)
+    pub gpu_phys_inst_addr: u64,               // +0x10 (`gpuPhysInstAddr`)
+    pub gpu_phys_io_addr: u64,                 // +0x18 (`gpuPhysIoAddr`)
+    pub nv_domain_bus_device_func: u64,        // +0x20 (`nvDomainBusDeviceFunc`)
+    pub sim_access_buf_phys_addr: u64,         // +0x28 (`simAccessBufPhysAddr`)
+    pub notify_op_shared_surf_addr: u64,       // +0x30 (`notifyOpSharedSurfacePhysAddr`)
+    pub pcie_atomics_op_mask: u64,             // +0x38 (`pcieAtomicsOpMask`)
+    pub console_mem_size: u64,                 // +0x40 (`consoleMemSize`)
+    pub max_user_va: u64,                      // +0x48 (`maxUserVa`)
+    pub pci_config_mirror_base: u32,           // +0x50 (`pciConfigMirrorBase`)
+    pub pci_config_mirror_size: u32,           // +0x54 (`pciConfigMirrorSize`)
+    pub pci_vendor_device_id: u32,             // +0x58 (`PCIDeviceID`)
+    pub pci_sub_id: u32,                       // +0x5c (`PCISubDeviceID`)
+    pub pci_rev_id: u32,                       // +0x60 (`PCIRevisionID`)
+    pub pcie_atomics_cpl_device_cap_mask: u32, // +0x64 (`pcieAtomicsCplDeviceCapMask`)
+    pub oor_arch: u8,                          // +0x68 (`oorArch`, 0 = X86_64)
+    pub cl_pdb_properties: u64,                // +0x70 (`clPdbProperties`)
+    pub hypervisor_type: u32,                  // +0x344 (`hypervisorType`, 4 = UNKNOWN)
+    pub virtual_config_bits: u16,              // +0x348 (`virtualConfigBits`)
+    pub is_passthru: bool,                     // +0x34a (`bIsPassthru`)
+    pub sys_timer_offset_ns: u64,              // +0x350 (`sysTimerOffsetNs`)
+    pub is_primary: bool,                      // +0x380 (`bIsPrimary`)
+    pub host_page_size: u64,                   // +0x398 (`hostPageSize`)
 }
 
 impl GspSetSystemInfo {
@@ -1146,22 +1175,25 @@ impl GspSetSystemInfo {
         wr_u64(out, 0x20, self.nv_domain_bus_device_func);
         wr_u64(out, 0x28, self.sim_access_buf_phys_addr);
         wr_u64(out, 0x30, self.notify_op_shared_surf_addr);
-        wr_u64(out, 0x38, self.pcie_power_control_value);
-        wr_u64(out, 0x40, self.pcie_config_bdf);
-        wr_u64(out, 0x48, self.os_tick_freq);
-        wr_u32(out, 0x50, self.max_user_va as u32);
-        wr_u32(out, 0x54, (self.max_user_va >> 32) as u32);
+        wr_u64(out, 0x38, self.pcie_atomics_op_mask);
+        wr_u64(out, 0x40, self.console_mem_size);
+        wr_u64(out, 0x48, self.max_user_va);
+        wr_u32(out, 0x50, self.pci_config_mirror_base);
+        wr_u32(out, 0x54, self.pci_config_mirror_size);
         wr_u32(out, 0x58, self.pci_vendor_device_id);
         wr_u32(out, 0x5c, self.pci_sub_id);
         wr_u32(out, 0x60, self.pci_rev_id);
-        wr_u32(out, 0x64, self.pcie_power_control_present);
-        out[0x68] = u8::from(self.is_passthru);
-        wr_u32(out, 0x344, self.chip_flags);
-        let dom = self.pci_domain.to_le_bytes();
-        out[0x348] = dom[0];
-        out[0x349] = dom[1];
-        wr_u64(out, 0x350, self.gsp_log_timestamp_freq);
-        wr_u64(out, 0x398, self.os_wall_clock_ns);
+        wr_u32(out, 0x64, self.pcie_atomics_cpl_device_cap_mask);
+        out[0x68] = self.oor_arch;
+        wr_u64(out, 0x70, self.cl_pdb_properties);
+        wr_u32(out, 0x344, self.hypervisor_type);
+        let vcb = self.virtual_config_bits.to_le_bytes();
+        out[0x348] = vcb[0];
+        out[0x349] = vcb[1];
+        out[0x34a] = u8::from(self.is_passthru);
+        wr_u64(out, 0x350, self.sys_timer_offset_ns);
+        out[0x380] = u8::from(self.is_primary);
+        wr_u64(out, 0x398, self.host_page_size);
         Ok(GSP_SET_SYSTEM_INFO_BYTES)
     }
 
@@ -1177,19 +1209,23 @@ impl GspSetSystemInfo {
             nv_domain_bus_device_func: rd_u64(bytes, 0x20),
             sim_access_buf_phys_addr: rd_u64(bytes, 0x28),
             notify_op_shared_surf_addr: rd_u64(bytes, 0x30),
-            pcie_power_control_value: rd_u64(bytes, 0x38),
-            pcie_config_bdf: rd_u64(bytes, 0x40),
-            os_tick_freq: rd_u64(bytes, 0x48),
-            max_user_va: u64::from(rd_u32(bytes, 0x50)) | (u64::from(rd_u32(bytes, 0x54)) << 32),
+            pcie_atomics_op_mask: rd_u64(bytes, 0x38),
+            console_mem_size: rd_u64(bytes, 0x40),
+            max_user_va: rd_u64(bytes, 0x48),
+            pci_config_mirror_base: rd_u32(bytes, 0x50),
+            pci_config_mirror_size: rd_u32(bytes, 0x54),
             pci_vendor_device_id: rd_u32(bytes, 0x58),
             pci_sub_id: rd_u32(bytes, 0x5c),
             pci_rev_id: rd_u32(bytes, 0x60),
-            pcie_power_control_present: rd_u32(bytes, 0x64),
-            is_passthru: bytes[0x68] != 0,
-            chip_flags: rd_u32(bytes, 0x344),
-            pci_domain: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
-            gsp_log_timestamp_freq: rd_u64(bytes, 0x350),
-            os_wall_clock_ns: rd_u64(bytes, 0x398),
+            pcie_atomics_cpl_device_cap_mask: rd_u32(bytes, 0x64),
+            oor_arch: bytes[0x68],
+            cl_pdb_properties: rd_u64(bytes, 0x70),
+            hypervisor_type: rd_u32(bytes, 0x344),
+            virtual_config_bits: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
+            is_passthru: bytes[0x34a] != 0,
+            sys_timer_offset_ns: rd_u64(bytes, 0x350),
+            is_primary: bytes[0x380] != 0,
+            host_page_size: rd_u64(bytes, 0x398),
         })
     }
 }
@@ -1508,6 +1544,14 @@ impl ContinuationAssembler {
         NvStatus(self.primary_status)
     }
 
+    pub const fn expected_seq(&self) -> u32 {
+        self.expected_seq
+    }
+
+    pub const fn received_primary(&self) -> bool {
+        self.received_primary
+    }
+
     /// Feeds one decoded `(RpcHeader, payload)` packet into `out`, validating function/sequence
     /// progression (`expected_func @ start_seq`, then `CONTINUATION_RECORD @ start_seq + k`).
     pub fn push(&mut self, hdr: &RpcHeader, payload: &[u8], out: &mut [u8]) -> Result<bool, Error> {
@@ -1755,19 +1799,33 @@ mod tests {
             unload
         );
 
-        // 5. GSP_SET_SYSTEM_INFO (0x48, 0x3a8 bytes, _nv054780rm)
+        // 5. GSP_SET_SYSTEM_INFO (0x48, 0x3a8 bytes, 580 GspSystemInfo)
         let si = GspSetSystemInfo {
             gpu_phys_addr: 0xfb00_0000,
             gpu_phys_fb_addr: 0x100_0000_0000,
-            pci_vendor_device_id: 0x2684_10de,
-            pci_domain: 0x0001,
             max_user_va: 0x0000_7fff_ffff_0000,
-            gsp_log_timestamp_freq: 1_000_000_000,
+            pci_config_mirror_base: 0x0008_8000,
+            pci_config_mirror_size: 0x0000_1000,
+            pci_vendor_device_id: 0x2684_10de,
+            oor_arch: 0,
+            cl_pdb_properties: 1,
+            hypervisor_type: 4,
+            virtual_config_bits: 0x0001,
             is_passthru: true,
+            sys_timer_offset_ns: 1_000_000_000,
+            is_primary: true,
+            host_page_size: 0x1000,
             ..GspSetSystemInfo::default()
         };
         let n = si.encode(&mut buf).unwrap();
         assert_eq!(n, GSP_SET_SYSTEM_INFO_BYTES);
+        assert_eq!(rd_u64(&buf, 0x48), si.max_user_va);
+        assert_eq!(rd_u32(&buf, 0x50), 0x0008_8000);
+        assert_eq!(rd_u32(&buf, 0x54), 0x0000_1000);
+        assert_eq!(buf[0x68], 0);
+        assert_eq!(buf[0x34a], 1);
+        assert_eq!(buf[0x380], 1);
+        assert_eq!(rd_u64(&buf, 0x398), 0x1000);
         assert_eq!(GspSetSystemInfo::decode(&buf[..n]).unwrap(), si);
 
         // 6. SET_REGISTRY (0x49, _nv000813rm + _nv053902rm)
@@ -1929,6 +1987,31 @@ mod tests {
     }
 
     #[test]
+    fn gsp_620_rpc_limit_fills_one_64k_element() {
+        // `gspMsgQueueGetMaxRpcSize`: 0x10000 - 0x18 plaintext (0x10000 - 0x28 encrypted).
+        assert_eq!(RPC_MAX_LENGTH_620, 0xffe8);
+        assert_eq!(RPC_MAX_LENGTH_620_ENCRYPTED, 0xffd8);
+
+        let payload_len = RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
+        let body = [0x3cu8; RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES];
+        let rpc = RpcHeader::request(func::GSP_RM_CONTROL, payload_len as u32, 1, 0);
+        let mut frame = [0u8; MSG_ELEM_MAX_BYTES];
+        let (total, elems) =
+            pack_message_620(&mut frame, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        assert_eq!(total, MSG_ELEM_MAX_BYTES);
+        assert_eq!(elems, 16);
+        assert!(unpack_message_620(&frame, false).is_ok());
+
+        let over = RpcHeader::request(func::GSP_RM_CONTROL, (payload_len + 1) as u32, 1, 0);
+        let body = [0x3cu8; RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES + 1];
+        let mut frame = [0u8; MSG_ELEM_MAX_BYTES + 1];
+        assert_eq!(
+            pack_message_620(&mut frame, NVDM_TYPE_RM_RPC, &over, &body, false, None),
+            Err(Error::BadLength)
+        );
+    }
+
+    #[test]
     fn unlock_registry_packs_dynbar1_p2p_unpriv_prof_and_ecc() {
         let mut buf = [0u8; 512];
         let default_len =
@@ -1957,5 +2040,22 @@ mod tests {
         assert!(buf[..ecc_len]
             .windows(b"RMEnableEcc".len())
             .any(|w| w == b"RMEnableEcc"));
+    }
+
+    #[test]
+    fn queue_ring_handles_unnormalized_pointers_without_underflow() {
+        let ring = QueueRing {
+            pages: 16,
+            read_ptr: 40,  // normalized = 8
+            write_ptr: 20, // normalized = 4 -> used = 12, free = 3
+        };
+        assert_eq!(ring.free_pages(), 3);
+        let mut ring2 = ring;
+        assert_eq!(ring2.reserve(3), Ok(4));
+        assert_eq!(ring2.write_ptr, 7);
+        assert_eq!(ring2.free_pages(), 0);
+        ring2.consume(4);
+        assert_eq!(ring2.read_ptr, 12);
+        assert_eq!(ring2.free_pages(), 4);
     }
 }

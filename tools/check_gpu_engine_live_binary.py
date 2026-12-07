@@ -17,7 +17,9 @@ Two things are written per case:
 
 1. `construct` lines: the construction-time value of every field the Rust engine states
    (`gpu/engine_bodies.rs::States`, `gpu/engine_bodies_more.rs`) and their arguments hold,
-   read from the constructed objects before any pass runs.
+   read from the constructed objects before any pass runs. `construct-pointer` lines give a
+   pointer field the Rust constructor states (`gpu/timer/construct.rs`) as `null`, an offset
+   into its own object, or `outside`.
 
 2. Per live callback, a `live` block:
      live <descriptor> <slot> <wrapper> <body> <locked>
@@ -60,6 +62,10 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gpu_bar1_engine_oracle_check import require, write_or_check_json, write_or_check_text  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_gpu_engine_dispatch_binary as D  # noqa: E402
@@ -499,6 +505,20 @@ FIELDS = (
     ("Lpwr", 0x1208, 8),
     ("OBJINFOROM", 0x1f80, 1),
 )
+# OBJTMR ConstructEngine _nv059547rm with _nv049710rm (gpu/timer/construct.rs): the
+# property byte it tests, the words it stores, and the two bytes of every alarm-pool entry.
+FIELDS += (
+    ("OBJTMR", 0x24b, 1), ("OBJTMR", 0x251c, 1), ("OBJTMR", 0x2510, 8),
+    ("OBJTMR", 0x2520, 8), ("OBJTMR", 0x2068, 8),
+) + tuple(("OBJTMR", 0x268 + 0x50 * entry + field, 1)
+          for entry in range(96) for field in (0x20, 0x30))
+# Pointer fields it stores, written as `construct-pointer <label>+<offset> <target>`: `null`,
+# `+<offset>` into the same object, or `outside` (the spinlock). The free-list heads, the next
+# link of every entry of both pools, and the event +24f8 (null unless OBJTMR+24b is set).
+OBJECT_POINTERS = (
+    ("OBJTMR", 0x2500), ("OBJTMR", 0x260), ("OBJTMR", 0x2070), ("OBJTMR", 0x24f8),
+) + tuple(("OBJTMR", 0x268 + 0x50 * entry + 0x48) for entry in range(96)) \
+  + tuple(("OBJTMR", 0x2078 + 0x20 * entry + 0x18) for entry in range(36))
 # Fields of other engines' objects: (label, GPU child offset, offset in that object, bytes).
 FOREIGN = (
     ("gpu_2068_337", 0x2068, 0x337, 1), ("gpu_1ec0_4384", 0x1ec0, 0x4384, 4),
@@ -565,7 +585,7 @@ class Registers:
             # (tools/check_gpu_graphics_init_binary.py).
             if offset in (0x1070, 0x40960c, 0x500920):
                 return 0, f"gr_init_{offset:x}"
-        assert history, f"register {offset:#x} has no transcript value"
+        require(history, f"register {offset:#x} has no transcript value")
         start = self.floor
         if self.window:
             first, last = self.window
@@ -598,7 +618,7 @@ def objects():
     blocks = sorted(live["allocations"])
     for label, pointer in found.items():
         block = max((entry for entry in blocks if entry[0] <= pointer), default=None)
-        assert block and pointer < block[0] + block[1], f"{label} is in no allocation"
+        require(block and pointer < block[0] + block[1], f"{label} is in no allocation")
         result[label] = (pointer, block[0] + block[1] - pointer)
     return result
 
@@ -757,7 +777,7 @@ def live_hook(emu, address, size, unused):
     number = D.number(D.symbol(body))
     key = (descriptor >> 8, slot)
     expected = live["selected"][key]
-    assert expected in (None, number), f"{descriptor:x} {slot} dispatches to {number}"
+    require(expected in (None, number), f"{descriptor:x} {slot} dispatches to {number}")
     emit(f"live {descriptor:x} {slot} {D.number(D.symbol(target))} {number} "
          f"{int(world['locked'])}")
     live["registers"].enter(WINDOWS.get(key), PASS_START[live["pass"]])
@@ -769,7 +789,7 @@ def live_hook(emu, address, size, unused):
     event = world["events"][-1]
 
     def after(value):
-        assert live["callee"] is None, f"{live['callee']} did not return"
+        require(live["callee"] is None, f"{live['callee']} did not return")
         body_delta()
         emit(compare_with_transcript(key))
         emit(f"status {value & 0xffffffff:x}")
@@ -883,10 +903,16 @@ def construct(selected):
         if (users[0] >> 8, slot) in selected:
             E.wq(table + D.SLOT_OFFSET[slot], LIVE_STUBS + 16 * len(live["stubs"]))
             live["stubs"].append((table, slot, target))
-    assert len(live["stubs"]) == len(selected), "a selected slot is not a non-default slot"
+    require(len(live["stubs"]) == len(selected), "a selected slot is not a non-default slot")
     for label, offset, width in FIELDS:
         pointer = live["objects"][label][0]
         lines.append(f"construct {label}+{offset:x} {E.read(pointer + offset, width).hex()}")
+    for label, offset in OBJECT_POINTERS:
+        pointer, size = live["objects"][label]
+        value = E.q(pointer + offset)
+        target = ("null" if value == 0 else
+                  f"+{value - pointer:x}" if pointer <= value < pointer + size else "outside")
+        lines.append(f"construct-pointer {label}+{offset:x} {target}")
     for label, child, offset, width in FOREIGN:
         pointer = E.q(gpu + child)
         lines.append(f"construct {label} " +
@@ -1012,8 +1038,12 @@ def survey():
                   "read, an open-layer symbol without a fixture, an unmapped access, a wait).",
         "callbacks": results,
     }
-    (ROOT / "reports/gv100-engine-callback-survey.json").write_text(
-        json.dumps(report, indent=1) + "\n")
+    write_or_check_json(
+        ROOT / "reports/gv100-engine-callback-survey.json",
+        report,
+        check="--check" in sys.argv,
+        indent=1,
+    )
     print(json.dumps({"report": "reports/gv100-engine-callback-survey.json",
                       "callbacks": len(results),
                       "completed": sum(entry["completed"] for entry in results)}))
@@ -1028,9 +1058,8 @@ def main():
     lines = case("first-open-live", dict(LIVE))
     if "PRINT" in sys.argv:
         print("\n".join(lines))
-    OUT.mkdir(parents=True, exist_ok=True)
     text = "\n".join(lines) + "\n"
-    (OUT / "original-engine-live.txt").write_text(text)
+    write_or_check_text(OUT / "original-engine-live.txt", text, check="--check" in sys.argv)
     print(json.dumps({"oracle": "target/gpu-stage/original-engine-live.txt",
                       "sha256": hashlib.sha256(text.encode()).hexdigest(),
                       "live_callbacks": sum(line.startswith("live ") for line in lines),

@@ -2,6 +2,8 @@
 """Assemble each gate fixture and assert what the checker reports for that case alone."""
 import json
 import os
+import shutil
+import tempfile
 import struct
 import subprocess
 import sys
@@ -200,6 +202,74 @@ def observed_printing(fixture, object_path):
 
 
 class KernelModuleGate(unittest.TestCase):
+    @unittest.skipUnless(any(os.access(p, os.X_OK) for p in ("/usr/sbin/modinfo", "/sbin/modinfo")),
+                         "needs kmod's modinfo in a standard administration directory")
+    def test_modinfo_outside_user_path(self):
+        # Use a real ELF module-info section, without loading a module. A normal
+        # user PATH may contain binutils but omit /sbin and /usr/sbin (#57).
+        obj = case_object("defined-exports")
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            module = directory / "fixture.ko"
+            subprocess.run(["as", "-o", str(module)], input=
+                           '.section .modinfo,"a"\n.asciz "name=nvidia_rs"\n',
+                           text=True, check=True)
+            for tool in ("readelf", "objdump", "nm"):
+                (directory / tool).symlink_to(shutil.which(tool))
+            env = dict(os.environ, PATH=str(directory), NV_RS_KERNEL_IBT="0")
+            args = [sys.executable, str(CHECKER), str(obj), str(module)]
+            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            self.assertNotIn("Traceback", result.stderr)
+            report = json.loads(result.stdout)
+            self.assertTrue(report["checks"]["distinct_diagnostic_module_name"])
+            self.assertTrue(report["checks"]["no_PCI_aliases"])
+            # A caller-provided modinfo must take precedence over the fallback.
+            wrapper = directory / "modinfo"
+            wrapper.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "print('different_name' if sys.argv[2] == 'name' else '')\n")
+            wrapper.chmod(0o755)
+            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(json.loads(result.stdout)["checks"]["distinct_diagnostic_module_name"])
+
+    def test_localized_binutils_preserve_gate_results(self):
+        # Real binutils process real ELF fixtures. Translate only their headings
+        # when the caller requests a foreign locale, so this regression does not
+        # depend on installed locale definitions or translation packages.
+        with tempfile.TemporaryDirectory() as directory:
+            for tool in ("readelf", "objdump"):
+                wrapper = Path(directory) / tool
+                real_tool = shutil.which(tool)
+                self.assertIsNotNone(real_tool)
+                wrapper.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, subprocess, sys\n"
+                    f"result = subprocess.run([{real_tool!r}, *sys.argv[1:]], "
+                    "capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))\n"
+                    "output = result.stdout\n"
+                    "if os.environ.get('LC_ALL') != 'C':\n"
+                    "    output = output.replace('Machine:', 'Машина:')\n"
+                    "    output = output.replace('Disassembly of section', 'Дизассемблирование раздела')\n"
+                    "sys.stdout.write(output)\n"
+                    "sys.stderr.write(result.stderr)\n"
+                    "sys.exit(result.returncode)\n"
+                )
+                wrapper.chmod(0o755)
+            for name in ("entry", "no-endbr-entry"):
+                obj = case_object(name)
+                args = [sys.executable, str(CHECKER), str(obj), "--object-only"]
+                reference = subprocess.run(args, capture_output=True, text=True,
+                                           env=dict(os.environ, LC_ALL="C", NV_RS_KERNEL_IBT="1"))
+                expected = json.loads(reference.stdout)
+                for lc_all in ("ru_RU.UTF-8", ""):
+                    with self.subTest(name=name, lc_all=lc_all):
+                        env = dict(os.environ, LC_ALL=lc_all, LANG="ru_RU.UTF-8", LANGUAGE="ru",
+                                   NV_RS_KERNEL_IBT="1", PATH=directory + os.pathsep + os.environ["PATH"])
+                        result = subprocess.run(args, capture_output=True, text=True, env=env)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertEqual(result.returncode, reference.returncode, result.stderr)
+                        self.assertEqual(json.loads(result.stdout), expected)
+
     def test_cases_that_do_not_depend_on_name_printing(self):
         for name, want in CASES.items():
             with self.subTest(case=name):
@@ -280,6 +350,54 @@ class KernelModuleGate(unittest.TestCase):
                                                 not_entry_pad=0, endbr_rule=True, exports=True, duplicate=1))
             CASES_RUN.append("reserved-st_shndx")
 
+    def test_make_modules_passes_kbuild_config_to_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            repo = work / "repo"
+            (repo / "tools").mkdir(parents=True)
+            (repo / "kernel-open").mkdir()
+            (repo / "src/nvidia").mkdir(parents=True)
+            for path in ("Makefile", "utils.mk", "version.mk", "tools/timer-timeout-build-product.py"):
+                shutil.copyfile(ROOT / path, repo / path)
+
+            # Exercise the real modules recipe without compiling or loading a module.
+            (repo / "src/nvidia/Makefile").write_text("all:\n\t@:\n", encoding="utf-8")
+            (repo / "tools/check_kernel_module.py").write_text(
+                "import os\n"
+                "from pathlib import Path\n"
+                "config = Path(os.environ['KERNEL_OUTPUT']) / '.config'\n"
+                "Path('kernel-open/audited.config').write_bytes(config.read_bytes())\n",
+                encoding="utf-8",
+            )
+
+            source_config = b"CONFIG_X86_KERNEL_IBT=y\n"
+            output_config = b"# CONFIG_X86_KERNEL_IBT is not set\n"
+            for directory, config in (("kernel-source", source_config), ("kernel-output", output_config)):
+                kernel = work / directory
+                kernel.mkdir()
+                (kernel / ".config").write_bytes(config)
+                (kernel / "Makefile").write_text(
+                    'modules:\n\t@cp .config "$(M)/built-with.config"\n', encoding="utf-8"
+                )
+
+            env = {"PATH": os.environ["PATH"], "HOME": tmp}
+            cases = (
+                (("KERNEL_SOURCES=kernel-source",), source_config),
+                (("KDIR=kernel-source", "SYSOUT=kernel-output"), output_config),
+            )
+            for options, config in cases:
+                with self.subTest(options=options):
+                    result = subprocess.run(
+                        ["make", "-f", str(repo / "Makefile"), "modules", *options],
+                        cwd=work,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((repo / "kernel-open/built-with.config").read_bytes(), config)
+                    self.assertEqual((repo / "kernel-open/audited.config").read_bytes(), config)
+
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with
         # the GOT-relocation, runtime-symbol, module-name and PCI-alias checks skipped.
@@ -290,6 +408,54 @@ class KernelModuleGate(unittest.TestCase):
             self.assertNotIn("no_PCI_aliases", report["checks"])
             self.assertTrue(check(object_path)["checks"]["module_present"])
             CASES_RUN.append("module-required")
+
+    def test_rethunk_checks_compiler_builtin_names(self):
+        # The name must not exempt code emitted by an unhardened compiler_builtins.
+        OUT.mkdir(parents=True, exist_ok=True)
+        for name in ("strlen", "memcmp", "bcmp"):
+            for hardened in (False, True):
+                with self.subTest(name=name, hardened=hardened):
+                    path = OUT / f"{name}-{hardened}.o"
+                    instruction = "jmp __x86_return_thunk" if hardened else "ret"
+                    source = f".text\n.globl {name}\n.type {name}, @function\n{name}:\n {instruction}\n"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    result = subprocess.run(
+                        [sys.executable, str(CHECKER), str(path), "--object-only"],
+                        capture_output=True, text=True,
+                        env=dict(os.environ, NV_RS_KERNEL_IBT="0", NV_RS_KERNEL_RETHUNK="1"),
+                    )
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["checks"]["no_naked_ret_under_rethunk"], hardened)
+                    CASES_RUN.append(f"rethunk-{name}-{hardened}")
+
+    def test_rust_object_calls_to_memcpy_memset_memmove_are_refused(self):
+        # CLAUDE.md and AGENTS.md say the module check fails on these calls; it did not
+        # look for them. prepare_kernel_archive.py drops the compiler_builtins copies, so a lowered copy or
+        # fill in Rust would bind to the kernel's symbol and pass unnoticed. "defined" keeps a local
+        # definition beside the call: a builtin that survived the archive step is still a call. strlen is
+        # allowed on purpose (456fafd2 binds Rust's CStr calls to Linux's strlen), so it must stay green.
+        OUT.mkdir(parents=True, exist_ok=True)
+        for name, refused in (("memcpy", True), ("memset", True), ("memmove", True), ("strlen", False)):
+            for defined in (False, True):
+                with self.subTest(name=name, defined=defined):
+                    path = OUT / f"call-{name}-{'defined' if defined else 'undefined'}.o"
+                    source = ".text\n.globl caller\n.type caller, @function\ncaller:\n endbr64\n call " + name + "\n int3\n"
+                    if defined:
+                        source += f".globl {name}\n.type {name}, @function\n{name}:\n endbr64\n int3\n"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    result = subprocess.run(
+                        [sys.executable, str(CHECKER), str(path), "--object-only"],
+                        capture_output=True, text=True, env=dict(os.environ, NV_RS_KERNEL_IBT="1"),
+                    )
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["checks"]["no_Rust_object_calls_to_memcpy_memset_memmove"], not refused)
+                    self.assertEqual(report["rust_object_calls_to_memcpy_memset_memmove"], [name] if refused else [])
+                    self.assertEqual(f"calls {name};" in result.stderr, refused)
+                    CASES_RUN.append(f"rust-call-{name}-{'defined' if defined else 'undefined'}")
+        with self.subTest(case="no-call-control"):
+            report = check(case_object("entry"))
+            self.assertTrue(report["checks"]["no_Rust_object_calls_to_memcpy_memset_memmove"])
+            CASES_RUN.append("rust-call-none")
 
     def test_rethunk_and_sls_static_mitigation_gates(self):
         # Synthetic case_object("entry") contains a naked `ret` without `int3`:
@@ -316,6 +482,65 @@ class KernelModuleGate(unittest.TestCase):
             self.assertFalse(report["checks"]["no_unhardened_sls_return"])
             self.assertEqual(res.returncode, 1)
             CASES_RUN.append("sls-rejects-unhardened-ret")
+
+    def test_call_padding_section_relative_entries_and_metadata(self):
+        # Under CONFIG_CALL_PADDING (-Z patchable-function-entry=16,16), each per-function code
+        # section begins with 16 NOP bytes before the STT_FUNC entry, and __patchable_function_entries
+        # points to the NOP preamble. A section-relative pointer to the padded STT_FUNC entry passes
+        # iff the entry starts with endbr64 and the preamble is strictly NOP padding.
+        OUT.mkdir(parents=True, exist_ok=True)
+        cases = [
+            (
+                "call-padding-valid",
+                ".section .text.padded_ok,\"ax\"\n"
+                ".Lpad:\n .rept 16\n nop\n .endr\n"
+                ".type padded_ok, @function\n"
+                "padded_ok:\n endbr64\n ret\n"
+                ".section __patchable_function_entries,\"a\"\n .quad .Lpad\n"
+                ".section .rodata,\"a\"\n .quad padded_ok\n",
+                True, 0, 0,
+            ),
+            (
+                "call-padding-no-endbr",
+                ".section .text.padded_bad,\"ax\"\n"
+                ".Lpad:\n .rept 16\n nop\n .endr\n"
+                ".type padded_bad, @function\n"
+                "padded_bad:\n ret\n"
+                ".section __patchable_function_entries,\"a\"\n .quad .Lpad\n"
+                ".section .rodata,\"a\"\n .quad padded_bad\n",
+                False, 1, 0,
+            ),
+            (
+                "call-padding-non-nop-prefix",
+                ".section .text.non_nop,\"ax\"\n"
+                "xor %eax, %eax\n .rept 14\n nop\n .endr\n"
+                ".type non_nop, @function\n"
+                "non_nop:\n endbr64\n ret\n"
+                ".section .rodata,\"a\"\n .quad non_nop\n",
+                False, 0, 1,
+            ),
+            (
+                "call-padding-func-sym-nonzero-addend",
+                ".section .text.sym_off,\"ax\"\n"
+                ".globl base_fn\n"
+                ".type base_fn, @function\n"
+                "base_fn:\n .rept 16\n nop\n .endr\n"
+                ".type target_fn, @function\n"
+                "target_fn:\n endbr64\n ret\n"
+                ".section .rodata,\"a\"\n .quad base_fn+16\n",
+                False, 0, 1,
+            ),
+        ]
+        for name, source, want_rule, want_no_endbr, want_nonzero in cases:
+            with self.subTest(case=name):
+                path = OUT / f"{name}.o"
+                subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                report = check(path)
+                self.assertEqual(report["data_relocations_to_code"], 1)
+                self.assertEqual(report["data_relocation_targets_without_endbr"], want_no_endbr)
+                self.assertEqual(report["data_relocations_with_nonzero_addend"], want_nonzero)
+                self.assertEqual(report["checks"]["endbr64_at_data_relocation_targets"], want_rule)
+                CASES_RUN.append(name)
 
 
 if __name__ == "__main__":

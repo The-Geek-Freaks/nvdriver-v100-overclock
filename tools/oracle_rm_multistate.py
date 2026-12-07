@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python3
+#!/usr/bin/env python3
 """Multi-State Stateful RM Control Unicorn Binary Oracle (Pillar 5).
 
 Probes ALL 2,096 NVIDIA 580.178.04 RM controls in `nv-kernel.o_binary` via Unicorn
@@ -143,7 +143,7 @@ def build_unicorn_world():
     import check_rmapi_binary as crb
 
     if not crb.TRANSCRIPT.exists():
-        alt = Path("/home/geodd/nvidia-driver-rs/target/trace/b3-bar0.txt")
+        alt = Path(__file__).resolve().parents[1] / "target/trace/b3-bar0.txt"
         if alt.exists():
             crb.TRANSCRIPT = alt
 

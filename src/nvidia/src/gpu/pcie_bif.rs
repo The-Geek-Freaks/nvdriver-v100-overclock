@@ -15,6 +15,7 @@ pub const NV_XVE_LINK_CONTROL_STATUS_2: u32 = 0x0008_80a8;
 pub const NV_XVE_PRIV_XV_0: u32 = 0x0008_8150;
 
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
+pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
 pub const LINK_CTRL_ASPM_MASK: u32 = 0x3;
 
 /// Standard PCIe link generations (encoded 1..=5 in `LINK_STATUS[19:16]`).
@@ -40,6 +41,17 @@ impl PcieSpeed {
         }
     }
 
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Gen1),
+            2 => Some(Self::Gen2),
+            3 => Some(Self::Gen3),
+            4 => Some(Self::Gen4),
+            5 => Some(Self::Gen5),
+            _ => None,
+        }
+    }
+
     pub const fn gts(self) -> u8 {
         match self {
             Self::Gen1 => 2, // 2.5 GT/s
@@ -47,6 +59,84 @@ impl PcieSpeed {
             Self::Gen3 => 8,
             Self::Gen4 => 16,
             Self::Gen5 => 32,
+        }
+    }
+}
+
+/// Resolves the upstream root port / bridge maximum supported PCIe generation (`PCI_EXP_LNKCAP_SLS`),
+/// falling back to `fallback` when no upstream PCIe bridge is present (e.g. a virtualized root bus).
+#[inline]
+pub const fn resolve_upstream_max_speed(upstream_raw: u32, fallback: PcieSpeed) -> PcieSpeed {
+    if upstream_raw >= 1 && upstream_raw <= 5 {
+        match PcieSpeed::from_raw(upstream_raw as u8) {
+            Some(s) => s,
+            None => fallback,
+        }
+    } else {
+        fallback
+    }
+}
+
+/// Resolves the effective `force_pcie_gen` setting for `(domain, bus, dev, func)`:
+/// returns a matching entry from `force_pcie_gen_map` (including explicit `0` to disable on
+/// a specific GPU/riser), otherwise falls back to the global `force_pcie_gen` parameter (#168).
+#[inline]
+pub fn effective_pcie_gen_for_bdf(
+    global_gen: u32,
+    map_spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> u32 {
+    if !map_spec.is_empty() {
+        if let Some(val) =
+            crate::gpu::hbm_clock::parse_bdf_clock_override_bytes(map_spec, domain, bus, dev, func)
+        {
+            return val;
+        }
+    }
+    global_gen
+}
+
+/// Applies an opt-in PCIe link-speed override with upstream bridge coordination:
+/// - Validates `req_gen` in `u32` before narrowing (rejecting out-of-range values like `258`).
+/// - Clamps to `min(device_max, upstream_max)`.
+/// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it, and
+///   restores the saved upstream target if link retraining fails.
+pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
+    req_gen: u32,
+    device_max: PcieSpeed,
+    upstream_raw: u32,
+    get_upstream_tls: impl FnOnce() -> u32,
+    mut set_upstream_tls: impl FnMut(u32) -> i32,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+) -> Option<(PcieSpeed, PcieSpeed, PcieSpeed)> {
+    let requested = PcieSpeed::from_u32(req_gen)?;
+    if requested < PcieSpeed::Gen2 {
+        return None;
+    }
+    let upstream_max = resolve_upstream_max_speed(upstream_raw, device_max);
+    let effective = requested.min(device_max).min(upstream_max);
+    if effective < PcieSpeed::Gen2 {
+        return None;
+    }
+    let bif = PcieBifState::new(device_max);
+    let before = bif.read_link_status(io).ok()?.speed;
+    if before >= effective {
+        return Some((before, effective, before));
+    }
+    let prev_upstream = get_upstream_tls();
+    let set_rc = set_upstream_tls(effective as u32);
+    match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
+        Ok((before, after)) => Some((before, effective, after)),
+        Err(_) => {
+            if set_rc == 0 && (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32
+            {
+                let _ = set_upstream_tls(prev_upstream);
+            }
+            None
         }
     }
 }
@@ -123,6 +213,48 @@ impl PcieBifState {
         io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)
     }
 
+    /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
+    /// clamping to `min(self.max_speed, upstream_max)`, polling `LINK_STATUS_TRAINING_BIT` to
+    /// completion, and attempting to restore the original target on subsequent failure.
+    pub fn force_link_speed_with_retrain(
+        &self,
+        io: &mut impl RegisterIo,
+        requested: PcieSpeed,
+        upstream_max: PcieSpeed,
+        mut delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        let before = self.read_link_status(io)?.speed;
+        let effective = requested.min(self.max_speed).min(upstream_max);
+        if before >= effective {
+            return Ok((before, before));
+        }
+        let orig_lcs2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
+        io.write32(
+            NV_XVE_LINK_CONTROL_STATUS_2,
+            (orig_lcs2 & !0xf) | (effective as u32),
+        )?;
+        let result = (|| {
+            let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+            for _ in 0..200 {
+                let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+                if (st & LINK_STATUS_TRAINING_BIT) == 0 {
+                    let after = self.read_link_status(io)?.speed;
+                    return Ok((before, after));
+                }
+                delay_us(500);
+            }
+            Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
+        })();
+        if result.is_err() {
+            // Once the target write succeeds, restore the original target on
+            // any subsequent error, not just a timeout. Preserve the original
+            // failure even if the best-effort restoration also fails.
+            let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2);
+        }
+        result
+    }
+
     /// Configures PCIe ASPM mode while respecting `RMDisableGpuASPMFlags` and `RMAspmL1War3729821`.
     pub fn configure_aspm(
         &self,
@@ -177,6 +309,127 @@ mod tests {
         }
     }
 
+    struct FaultBifRegs {
+        inner: MockBifRegs,
+        fail_at: usize,
+        calls: usize,
+        rollback_writes: usize,
+        fail_rollback: bool,
+    }
+
+    impl FaultBifRegs {
+        fn new(fail_at: usize) -> Self {
+            Self {
+                inner: MockBifRegs {
+                    lcs: (16 << 20) | (1 << 16),
+                    lcs2: 0xa1,
+                },
+                fail_at,
+                calls: 0,
+                rollback_writes: 0,
+                fail_rollback: false,
+            }
+        }
+        fn check(&mut self) -> Result<(), NvStatus> {
+            self.calls += 1;
+            if self.calls == self.fail_at {
+                Err(NvStatus(0x56))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RegisterIo for FaultBifRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.check()?;
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.check()?;
+            if offset == NV_XVE_LINK_CONTROL_STATUS_2 && value == 0xa1 {
+                self.rollback_writes += 1;
+                if self.fail_rollback {
+                    return Err(NvStatus(0x1f));
+                }
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn retrain_restores_endpoint_target_after_register_errors() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        // LCS read, retrain write, first poll read, final status read.
+        for fail_at in 4..=7 {
+            let mut regs = FaultBifRegs::new(fail_at);
+            assert_eq!(
+                bif.force_link_speed_with_retrain(
+                    &mut regs,
+                    PcieSpeed::Gen3,
+                    PcieSpeed::Gen3,
+                    |_| {},
+                ),
+                Err(NvStatus(0x56)),
+            );
+            assert_eq!(regs.inner.lcs2, 0xa1, "failure at operation {fail_at}");
+            assert_eq!(regs.rollback_writes, 1);
+        }
+    }
+
+    #[test]
+    fn retrain_preserves_original_error_if_rollback_also_fails() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let mut regs = FaultBifRegs::new(6);
+        regs.fail_rollback = true;
+        assert_eq!(
+            bif.force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen3, PcieSpeed::Gen3, |_| {},),
+            Err(NvStatus(0x56)),
+        );
+        assert_eq!(regs.rollback_writes, 1);
+    }
+
+    #[test]
+    fn retrain_does_not_rollback_before_target_write_succeeds() {
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        for fail_at in 1..=3 {
+            let mut regs = FaultBifRegs::new(fail_at);
+            assert_eq!(
+                bif.force_link_speed_with_retrain(
+                    &mut regs,
+                    PcieSpeed::Gen3,
+                    PcieSpeed::Gen3,
+                    |_| {},
+                ),
+                Err(NvStatus(0x56)),
+            );
+            assert_eq!(regs.inner.lcs2, 0xa1);
+            assert_eq!(regs.rollback_writes, 0);
+        }
+    }
+
+    #[test]
+    fn retrain_register_failure_restores_endpoint_and_bridge_targets() {
+        let mut regs = FaultBifRegs::new(7);
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, None);
+        assert_eq!(bridge_tls, 1);
+        assert_eq!(regs.inner.lcs2, 0xa1);
+        assert_eq!(regs.rollback_writes, 1);
+    }
+
     #[test]
     fn bif_reads_gen3_x16_switches_speed_and_applies_aspm_war() {
         let mut regs = MockBifRegs {
@@ -199,5 +452,167 @@ mod tests {
         bif.aspm_l1_war_3729821 = true;
         let eff = bif.configure_aspm(&mut regs, AspmMode::L0sL1).unwrap();
         assert_eq!(eff, AspmMode::L0s); // L1 masked by WAR 3729821
+    }
+
+    #[test]
+    fn force_link_speed_upgrades_gen1_to_gen2_and_rolls_back_on_timeout() {
+        let mut regs = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16), // Gen1 x16
+            lcs2: 1,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let (before, _after) = bif
+            .force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen2, PcieSpeed::Gen2, |_| {})
+            .unwrap();
+        assert_eq!(before, PcieSpeed::Gen1);
+        assert_eq!(regs.lcs2 & 0xf, 2);
+
+        // Stuck LINK_STATUS_TRAINING_BIT must time out and roll back lcs2.
+        let mut stuck = MockBifRegs {
+            lcs: LINK_STATUS_TRAINING_BIT | (1 << 16),
+            lcs2: 1,
+        };
+        assert_eq!(
+            bif.force_link_speed_with_retrain(&mut stuck, PcieSpeed::Gen3, PcieSpeed::Gen3, |_| {}),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(stuck.lcs2 & 0xf, 1);
+    }
+
+    #[test]
+    fn upstream_cap_clamps_target_and_per_bdf_map_overrides_global() {
+        // Upstream root port advertising Gen2 clamps a Gen4 request safely to Gen2 (#168).
+        let upstream = resolve_upstream_max_speed(2, PcieSpeed::Gen4);
+        assert_eq!(upstream, PcieSpeed::Gen2);
+        assert_eq!(
+            resolve_upstream_max_speed(0, PcieSpeed::Gen3),
+            PcieSpeed::Gen3
+        );
+        assert_eq!(
+            resolve_upstream_max_speed(99, PcieSpeed::Gen3),
+            PcieSpeed::Gen3
+        );
+
+        let mut regs = MockBifRegs {
+            lcs: (4 << 20) | (1 << 16), // Gen1 x4 mining card
+            lcs2: 1,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen4);
+        let (before, _) = bif
+            .force_link_speed_with_retrain(&mut regs, PcieSpeed::Gen4, upstream, |_| {})
+            .unwrap();
+        assert_eq!(before, PcieSpeed::Gen1);
+        assert_eq!(regs.lcs2 & 0xf, 2);
+
+        // Per-BDF force_pcie_gen_map overrides global setting, including explicit '=0' opt-out.
+        let map = b"0000:01:00.0=2, 02:00.0=0, 0001:81:00.0=3";
+        assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x01, 0, 0), 2);
+        assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x02, 0, 0), 0);
+        assert_eq!(effective_pcie_gen_for_bdf(0, map, 1, 0x81, 0, 0), 3);
+        assert_eq!(effective_pcie_gen_for_bdf(2, map, 0, 0x03, 0, 0), 2);
+    }
+
+    #[test]
+    fn override_rejects_u32_overflow_and_restores_upstream_tls_on_retrain_timeout() {
+        // Out-of-range u32 (258 -> 2 if truncated to u8) must be rejected without touching regs.
+        let mut regs = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+        };
+        let mut upstream_tls = 1u32;
+        let mut writes = 0u32;
+        let init_tls = upstream_tls;
+        let res = apply_pcie_gen_override_with_upstream(
+            258,
+            PcieSpeed::Gen3,
+            3,
+            || init_tls,
+            |v| {
+                upstream_tls = v;
+                writes += 1;
+                0
+            },
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(res, None);
+        assert_eq!(writes, 0);
+        assert_eq!(upstream_tls, 1);
+        assert_eq!(regs.lcs2, 1);
+
+        // Link already running faster than effective target (e.g. Gen5 with Gen4 device_max)
+        // must not lower the upstream bridge target speed.
+        let mut gen5_regs = MockBifRegs {
+            lcs: (16 << 20) | (5 << 16), // Gen5 x16
+            lcs2: 5,
+        };
+        let mut gen5_upstream_tls = 5u32;
+        let mut gen5_writes = 0u32;
+        let gen5_res = apply_pcie_gen_override_with_upstream(
+            5,
+            PcieSpeed::Gen4,
+            5,
+            || 5,
+            |v| {
+                gen5_upstream_tls = v;
+                gen5_writes += 1;
+                0
+            },
+            &mut gen5_regs,
+            |_| {},
+        );
+        assert_eq!(
+            gen5_res,
+            Some((PcieSpeed::Gen5, PcieSpeed::Gen4, PcieSpeed::Gen5))
+        );
+        assert_eq!(gen5_writes, 0);
+        assert_eq!(gen5_upstream_tls, 5);
+        assert_eq!(gen5_regs.lcs2, 5);
+
+        // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1.
+        let mut stuck = MockBifRegs {
+            lcs: LINK_STATUS_TRAINING_BIT | (1 << 16),
+            lcs2: 1,
+        };
+        let mut bridge_tls = 1u32;
+        let init_bridge = bridge_tls;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || init_bridge,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut stuck,
+            |_| {},
+        );
+        assert_eq!(res, None);
+        assert_eq!(stuck.lcs2 & 0xf, 1);
+        assert_eq!(bridge_tls, 1);
+
+        // Successful retrain retains the new upstream bridge TLS.
+        let mut ok_regs = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+        };
+        let mut ok_bridge_tls = 1u32;
+        let init_ok_bridge = ok_bridge_tls;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || init_ok_bridge,
+            |v| {
+                ok_bridge_tls = v;
+                0
+            },
+            &mut ok_regs,
+            |_| {},
+        );
+        assert!(res.is_some());
+        assert_eq!(ok_bridge_tls, 3);
+        assert_eq!(ok_regs.lcs2 & 0xf, 3);
     }
 }

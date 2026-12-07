@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Offline unit and C-build tests for tools/ioctl_capture/{nv_ioctl_capture.c,replay_diff.py}."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools" / "ioctl_capture"))
+
+import replay_diff  # noqa: E402
+
+
+def _group_capture_controls(json_path: Path) -> Counter[tuple[int, int, int]]:
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    counts: Counter[tuple[int, int, int]] = Counter()
+    for steps in data["workloads"].values():
+        for step in steps:
+            if step.get("kind") == "control":
+                counts[(int(step["cmd"]), int(step["size"]), int(step["status"]))] += 1
+    return counts
+
+
+def _diff_controls_tsv(json_path: Path, tsv_path: Path) -> list[str]:
+    expected = _group_capture_controls(json_path)
+    actual: dict[tuple[int, int, int], int] = {}
+    mismatches: list[str] = []
+
+    for lineno, raw in enumerate(tsv_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) != 4:
+            mismatches.append(f"line {lineno}: expected 4 tab-separated columns, got {len(cols)}: {raw!r}")
+            continue
+        cmd = int(cols[0], 0)
+        size = int(cols[1], 0)
+        status = int(cols[2], 0)
+        count = int(cols[3], 0)
+        key = (cmd, size, status)
+        if key in actual:
+            mismatches.append(
+                f"duplicate row at line {lineno}: cmd=0x{cmd:x} size={size} status=0x{status:x}"
+            )
+            continue
+        actual[key] = count
+
+    for key in sorted(set(expected) | set(actual)):
+        exp_count = expected.get(key, 0)
+        act_count = actual.get(key, 0)
+        if exp_count != act_count:
+            cmd, size, status = key
+            mismatches.append(
+                f"cmd=0x{cmd:x} size={size} status=0x{status:x}: expected count={exp_count}, actual count={act_count}"
+            )
+    return mismatches
+
+
+def _make_rm_control_record(dev: str, cmd: int, size: int, status: int) -> dict:
+    # NVOS54_PARAMETERS: hClient(0), hObject(4), cmd(8), flags(12), params(16..24), paramsSize(24), status(28)
+    buf = struct.pack("<IIIIQII", 1, 2, cmd, 0, 0, size, status)
+    req = (3 << 30) | (len(buf) << 16) | (0x46 << 8) | 0x2A
+    return {
+        "seq": 0,
+        "tid": 1,
+        "dev": dev,
+        "request": hex(req),
+        "nr": "0x2a",
+        "rc": 0,
+        "errno": 0,
+        "in": buf.hex(),
+        "out": buf.hex(),
+    }
+
+
+def _make_rm_alloc_48_record(dev: str, cls: int, size: int, status: int) -> dict:
+    # NVOS64_PARAMETERS (48 bytes): hRoot, hParent, hNew, hClass, pAllocParms, pRights, paramsSize, flags, status, pad
+    buf = struct.pack("<IIIIQQIIII", 1, 2, 3, cls, 0, 0, size, 0, status, 0)
+    req = (3 << 30) | (len(buf) << 16) | (0x46 << 8) | 0x2B
+    return {
+        "seq": 1,
+        "tid": 1,
+        "dev": dev,
+        "request": hex(req),
+        "nr": "0x2b",
+        "rc": 0,
+        "errno": 0,
+        "in": buf.hex(),
+        "out": buf.hex(),
+    }
+
+
+class IoctlCaptureTests(unittest.TestCase):
+    def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
+        self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
+        self.assertEqual(replay_diff.node_kind("/dev/nvidia0"), "gpu")
+        self.assertEqual(replay_diff.node_kind("/dev/nvidia7"), "gpu")
+        self.assertEqual(replay_diff.node_kind("/dev/nvidia-rs-rmapi-gpu3"), "gpu")
+        self.assertEqual(replay_diff.node_kind("/dev/nvidia-uvm"), "uvm")
+        self.assertEqual(replay_diff.node_kind("/dev/nvidia-rs-uvm"), "uvm")
+
+        ctrl = replay_diff.step_of(_make_rm_control_record("/dev/nvidia3", 0x20800101, 16, 0))
+        self.assertEqual(ctrl, {"kind": "control", "cmd": 0x20800101, "size": 16, "status": 0})
+
+        alloc = replay_diff.step_of(_make_rm_alloc_48_record("/dev/nvidia-rs-rmapi-gpu5", 0x40, 128, 0))
+        self.assertEqual(alloc, {"kind": "alloc", "class": 0x40, "size": 128, "status": 0})
+
+    def test_cli_golden_diff_and_error_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw = root / "sample.jsonl"
+            recs = [
+                _make_rm_control_record("/dev/nvidia1", 0x20800101, 16, 0),
+                _make_rm_alloc_48_record("/dev/nvidia1", 0x40, 128, 0),
+            ]
+            raw.write_text("\n".join(json.dumps(r) for r in recs) + "\n")
+            golden = root / "golden.json"
+            baseline = root / "baseline.json"
+
+            with redirect_stdout(io.StringIO()):
+                rc = replay_diff.main(["golden", str(raw), "-o", str(golden)])
+            self.assertEqual(rc, 0)
+
+            with redirect_stdout(io.StringIO()):
+                rc = replay_diff.main(["diff", str(golden), "sample", str(raw)])
+            self.assertEqual(rc, 0)
+
+            # --update-baseline without --baseline fails cleanly with exit 2.
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = replay_diff.main(["diff", str(golden), "sample", str(raw), "--update-baseline"])
+            self.assertEqual(rc, 2)
+            self.assertIn("--baseline", err.getvalue())
+
+            # Unknown workload fails cleanly with exit 1 instead of KeyError.
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = replay_diff.main(["diff", str(golden), "missing", str(raw)])
+            self.assertEqual(rc, 1)
+            self.assertIn("not found", err.getvalue())
+
+            # Baseline write/read round-trip.
+            with redirect_stdout(io.StringIO()):
+                rc = replay_diff.main(
+                    ["diff", str(golden), "sample", str(raw), "--baseline", str(baseline), "--update-baseline"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(baseline.read_text()), [])
+
+    def test_shim_compiles_cleanly_and_preserves_errno_on_non_nvidia_fd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            so_path = root / "nv_ioctl_capture.so"
+            next_so = root / "next_ioctl.so"
+            next_c = root / "next_ioctl.c"
+            probe_c = root / "probe.c"
+            probe_bin = root / "probe"
+
+            subprocess.run(
+                [
+                    "gcc",
+                    "-shared",
+                    "-fPIC",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-o",
+                    str(so_path),
+                    str(ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"),
+                    "-ldl",
+                    "-pthread",
+                ],
+                check=True,
+            )
+
+            # Second LD_PRELOAD shim standing in for libc ioctl(): verifies incoming errno
+            # was restored after readlink("/proc/self/fd/-1") failed with ENOENT, and returns
+            # 0 without modifying errno so a missing restore after real_ioctl() would fail too.
+            next_c.write_text(
+                """
+#include <errno.h>
+#include <stdio.h>
+
+int ioctl(int fd, unsigned long req, ...) {
+    (void)fd;
+    if (req == 0x1234UL) {
+        if (errno != EACCES) {
+            fprintf(stderr, "incoming errno clobbered before real_ioctl: got %d expected %d\\n", errno, EACCES);
+            errno = EIO;
+            return -1;
+        }
+        return 0;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+"""
+            )
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(next_so), str(next_c)],
+                check=True,
+            )
+
+            probe_c.write_text(
+                """
+#include <errno.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+
+int main(void) {
+    errno = EACCES;
+    int rc = ioctl(-1, 0x1234UL, (void *)0);
+    if (rc != 0 || errno != EACCES) {
+        fprintf(stderr, "sentinel errno not preserved: rc=%d errno=%d\\n", rc, errno);
+        return 1;
+    }
+    errno = 0;
+    rc = ioctl(-1, 0x5678UL, (void *)0);
+    if (rc != -1 || errno != ENOTTY) {
+        fprintf(stderr, "real_ioctl errno not preserved: rc=%d errno=%d\\n", rc, errno);
+        return 2;
+    }
+    return 0;
+}
+"""
+            )
+            subprocess.run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
+            env = dict(
+                os.environ,
+                LD_PRELOAD=f"{so_path}:{next_so}",
+                NV_CAPTURE_OUT=str(root / "out.jsonl"),
+            )
+            subprocess.run([str(probe_bin)], env=env, check=True)
+            self.assertFalse((root / "out.jsonl").exists())
+
+    def test_golden_controls_tsv_matches_stock_capture(self) -> None:
+        capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
+        tsv = ROOT / "captures" / "golden" / "controls.tsv"
+        expected = _group_capture_controls(capture)
+        self.assertGreater(len(expected), 0)
+        mismatches = _diff_controls_tsv(capture, tsv)
+        self.assertEqual(mismatches, [], "\n".join(mismatches))
+
+    def test_controls_tsv_detects_missing_or_altered_counts(self) -> None:
+        capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
+        tsv = ROOT / "captures" / "golden" / "controls.tsv"
+        lines = tsv.read_text(encoding="utf-8").splitlines()
+        first_data_idx = next(i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#"))
+        first_cols = lines[first_data_idx].split("\t")
+        first_cmd = first_cols[0]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Dropping a row from controls.tsv must fail and identify the missing command.
+            dropped = root / "dropped.tsv"
+            dropped.write_text(
+                "\n".join(lines[:first_data_idx] + lines[first_data_idx + 1 :]) + "\n",
+                encoding="utf-8",
+            )
+            mismatches = _diff_controls_tsv(capture, dropped)
+            self.assertEqual(len(mismatches), 1)
+            self.assertIn(f"cmd={first_cmd}", mismatches[0])
+            self.assertIn("actual count=0", mismatches[0])
+
+            # Changing a count by one must fail and report both expected and actual counts.
+            altered = root / "altered.tsv"
+            orig_count = int(first_cols[3], 0)
+            altered_cols = [*first_cols[:3], str(orig_count + 1)]
+            altered_lines = list(lines)
+            altered_lines[first_data_idx] = "\t".join(altered_cols)
+            altered.write_text("\n".join(altered_lines) + "\n", encoding="utf-8")
+            mismatches = _diff_controls_tsv(capture, altered)
+            self.assertEqual(len(mismatches), 1)
+            self.assertIn(f"cmd={first_cmd}", mismatches[0])
+            self.assertIn(f"expected count={orig_count}", mismatches[0])
+            self.assertIn(f"actual count={orig_count + 1}", mismatches[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

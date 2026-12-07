@@ -16,7 +16,7 @@
 typedef struct { atomic_llong value; } atomic64_t;
 #define ATOMIC64_INIT(v) {ATOMIC_VAR_INIT(v)}
 static inline s64 atomic64_read(atomic64_t *a){return atomic_load(&a->value);}
-static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){atomic_compare_exchange_strong(&a->value,&old,new_value);return old;}
+static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long long expected=old;atomic_compare_exchange_strong(&a->value,&expected,new_value);return (s64)expected;}
 #define DMA_BIT_MASK(n) ((n)==64?UINT64_MAX:((UINT64_C(1)<<(n))-1))
 #define max_t(t,a,b) ((t)(a)>(t)(b)?(t)(a):(t)(b))
 #define check_add_overflow(a,b,p) __builtin_add_overflow(a,b,p)
@@ -28,7 +28,9 @@ static inline void mutex_lock(struct mutex *m){assert(!pthread_mutex_lock(&m->va
 static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m->value));}
 static inline void *kzalloc(size_t n,int flags){(void)flags;return calloc(1,n);}
 static inline void kfree(void *p){free(p);}
-struct device {u64 *dma_mask,coherent_dma_mask;};
+struct device {u64 *dma_mask,coherent_dma_mask;unsigned refs;};
+static inline struct device *get_device(struct device *d){if(d)d->refs++;return d;}
+static inline void put_device(struct device *d){if(d){assert(d->refs);d->refs--;}}
 struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed;};
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
 static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}

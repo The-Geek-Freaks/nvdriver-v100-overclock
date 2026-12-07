@@ -6,6 +6,8 @@ use nv_rs_abi::NvStatus;
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` parameter block size (48 bytes).
 pub const CAPS_PARAMS_BYTES: usize = 48;
+/// `NV2080_CTRL_NVLINK_GET_NVLINK_STATUS_PARAMS` size in the 580.178.04 export table.
+pub const STATUS_PARAMS_BYTES_580: usize = 13_344;
 
 /// NVLink protocol version (`NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +159,68 @@ pub fn encode_status(enabled_mask: u64, out: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// Whether 580.178.04 constructs a `KernelNvlink` child (class `0xce6818`, GPU+0x2320) on a
+/// pre-GSP discrete chip, by `PMC_BOOT_0` architecture and implementation (as returned by
+/// `GpuFacts::arch`). `None` for a chip the original's chip HAL (`_nv006052rm`) does not map.
+///
+/// The child is built from the chip's presence list (GPU+0x2e0, installed per chip HAL index
+/// by `_nv005978rm` for PF_MONOLITHIC): only GP100 (`_nv030448rm`) and GV100 (`_nv030452rm`)
+/// list class `0xce6818`; GM107 `_nv030444rm`, GM108 `_nv030445rm`, GM200/GM204
+/// `_nv030446rm`, GM206 `_nv030447rm`, GP102/GP104 `_nv030449rm`, GP106/GP107
+/// `_nv030450rm` and GP108 `_nv030451rm` do not. Present here means the object is built; the
+/// PreInit sweep can still remove it at run time (`_nv042034rm`), which is not modelled.
+pub const fn pre_gsp_kernel_nvlink_present(architecture: u32, implementation: u32) -> Option<bool> {
+    match (architecture, implementation) {
+        (0x130, 0) | (0x140, 0) => Some(true),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) | (0x130, 2 | 4 | 6 | 7 | 8) => Some(false),
+        _ => None,
+    }
+}
+
+fn zero(out: &mut [u8], start: usize, end: usize) {
+    for b in out[start..end].iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) when the GPU has no `KernelNvlink`:
+/// `_nv047202rm` clears `enabledLinkMask` (+0x0c), the `enabledLinkMask` bitmask (+0x20, 16
+/// bytes), `discoveredLinkMask` (+0x08) and its bitmask (+0x10, 16 bytes), finds GPU+0x2320
+/// NULL and returns `NV_OK`. `capsTbl` and the version bytes (+0x00..+0x08) are not written.
+pub fn encode_caps_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
+    if out.len() < CAPS_PARAMS_BYTES {
+        return NvStatus(0x3a);
+    }
+    zero(out, 0x08, 0x30);
+    NvStatus::OK
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) when the GPU has no
+/// `KernelNvlink` on bare metal (GPU+0xe00 clear; the virtual branch differs and is not
+/// modelled), 580 layout: `_nv057433rm` writes `enabledLinkMask` (+0x00) = 0, clears the
+/// link-mask struct at +0x08 (16 bytes) and returns `NV_OK`. Nothing else is written.
+pub fn encode_status_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
+    if out.len() < 24 {
+        return NvStatus(0x3a);
+    }
+    zero(out, 0x00, 0x04);
+    zero(out, 0x08, 0x18);
+    NvStatus::OK
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) on a GPU that has NVLink but no
+/// enabled link (Tesla P100 PCIe): `enabledLinkMask` 0, `enabledLinks.lenMasks` 1 (+0x08),
+/// `enabledLinks.masks[0]` 0 and every `linkInfo` entry zero, as stock 580.178.04 answers on a
+/// Tesla P100 PCIe 16 GB [O] (`ctrl2080nvlink.h` / `ctrl2080nvlink_common.h` layout).
+pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
+    let st = encode_status(0, out);
+    if st != NvStatus::OK {
+        return st;
+    }
+    out[0x08] = 1;
+    NvStatus::OK
+}
+
 /// Per-link live state for `encode_status_gv100`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NvlinkLiveLinkInfo {
@@ -166,12 +230,24 @@ pub struct NvlinkLiveLinkInfo {
 }
 
 /// Encodes full `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes)
-/// for GV100 NVLink 2.0, including per-link `NV2080_CTRL_NVLINK_LINK_STATUS_INFO`
-/// entries (`0xd0` bytes each starting at `+0x20`) so `nvidia-smi nvlink --status`,
-/// `nvidia-smi topo -m`, and UVM `gpu_ops::usable_links` see live active NV2/NV1 links.
+/// for GV100 NVLink 2.0 using default V100-SXM2-32GB PCI identity (`0x1db5_10de`).
 pub fn encode_status_gv100(
     local_gpu_id: u32,
     links: &[NvlinkLiveLinkInfo; 6],
+    out: &mut [u8],
+) -> NvStatus {
+    encode_status_gv100_with_pci(local_gpu_id, 0x1db5_10de, links, &[0x1db5_10de; 6], out)
+}
+
+/// Encodes full `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes)
+/// for GV100 NVLink 2.0 with enumerated local/remote PCI identities, stock active link
+/// caps (`0x110a` with `VALID` set), `remoteDeviceInfo` at `+0x60`, and `localDeviceInfo`
+/// at `+0x98` (matching 580.178.04 ABI and fixing `#165` dual-NV6 LCE4 selection).
+pub fn encode_status_gv100_with_pci(
+    local_gpu_id: u32,
+    local_pci_dev_id: u32,
+    links: &[NvlinkLiveLinkInfo; 6],
+    remote_pci_dev_ids: &[u32; 6],
     out: &mut [u8],
 ) -> NvStatus {
     let st = encode_status(0x3f, out);
@@ -190,14 +266,27 @@ pub fn encode_status_gv100(
     let local_domain = (local_gpu_id >> 16) & 0xffff;
     let local_bus = ((local_gpu_id >> 8) & 0xff) as u16;
     let local_dev = (local_gpu_id & 0xff) as u16;
+    let loc_pci = if local_pci_dev_id != 0 {
+        local_pci_dev_id
+    } else {
+        0x1db5_10de
+    };
 
     for (idx, info) in links.iter().enumerate() {
         let base = 0x20 + idx * 0xd0;
         if base + 0xd0 > out.len() {
             break;
         }
-        // +0x00 capsTbl: VALID|ACTIVE|P2P|SYSMEM|P2P_ATOMICS|SYSMEM_ATOMICS
-        put32(out, base, 0x0000_01ff);
+        // +0x00 capsTbl: stock GV100 NVLink 2.0 active caps (`0x110a` with VALID set, #165).
+        put32(
+            out,
+            base,
+            if info.active {
+                0x0000_110a
+            } else {
+                0x0000_0000
+            },
+        );
         out[base + 0x04] = 1; // phyType = NVHS
         out[base + 0x05] = 8; // subLinkWidth = 8 lanes (NVLink 2.0)
                               // +0x08 linkState: 3 = ACTIVE, 0 = INIT
@@ -225,33 +314,38 @@ pub fn encode_status_gv100(
             out[base + 0x3a] = info.remote_link;
             out[base + 0x3b] = idx as u8;
 
-            // remoteDeviceInfo at +0x60 (NV2080_CTRL_NVLINK_DEVICE_INFO, 0x30 bytes):
+            // remoteDeviceInfo at +0x60 (NV2080_CTRL_NVLINK_DEVICE_INFO, 0x38 bytes):
             //   +0x00 deviceIdFlags (1 = PCI), +0x04 domain, +0x08 bus, +0x0a device,
             //   +0x0c function, +0x10 pciDeviceId, +0x18 deviceType (2 = GPU)
             let rem_base = base + 0x60;
             let rem_domain = (info.remote_gpu_id >> 16) & 0xffff;
             let rem_bus = ((info.remote_gpu_id >> 8) & 0xff) as u16;
             let rem_dev = (info.remote_gpu_id & 0xff) as u16;
+            let rem_pci = if remote_pci_dev_ids[idx] != 0 {
+                remote_pci_dev_ids[idx]
+            } else {
+                loc_pci
+            };
             put32(out, rem_base, 1); // FLAGS_PCI
             put32(out, rem_base + 0x04, rem_domain);
             put16(out, rem_base + 0x08, rem_bus);
             put16(out, rem_base + 0x0a, rem_dev);
             put16(out, rem_base + 0x0c, 0);
-            put32(out, rem_base + 0x10, 0x1db5_10de);
+            put32(out, rem_base + 0x10, rem_pci);
             put64(out, rem_base + 0x18, 2); // DEVICE_TYPE_GPU
         } else {
             out[base + 0x38] = 0;
             out[base + 0x3b] = idx as u8;
             put64(out, base + 0x60 + 0x18, 0xff); // DEVICE_TYPE_NONE
         }
-        // localDeviceInfo at +0x90:
-        let loc_base = base + 0x90;
+        // localDeviceInfo at +0x98 (0x60 + 0x38 = 0x98, matching 580.178.04 ABI):
+        let loc_base = base + 0x98;
         put32(out, loc_base, 1); // FLAGS_PCI
         put32(out, loc_base + 0x04, local_domain);
         put16(out, loc_base + 0x08, local_bus);
         put16(out, loc_base + 0x0a, local_dev);
         put16(out, loc_base + 0x0c, 0);
-        put32(out, loc_base + 0x10, 0x1db5_10de);
+        put32(out, loc_base + 0x10, loc_pci);
         put64(out, loc_base + 0x18, 2); // DEVICE_TYPE_GPU
     }
     NvStatus::OK
@@ -543,7 +637,11 @@ impl NvswitchRoutingTable {
         if !self.caps.supports_fla_routing {
             return NvStatus(0x56); // NV_ERR_NOT_SUPPORTED
         }
-        if !route.valid || route.fla_size == 0 || route.egress_port_mask == 0 {
+        if !route.valid
+            || route.fla_size == 0
+            || route.egress_port_mask == 0
+            || route.fla_base.checked_add(route.fla_size).is_none()
+        {
             return NvStatus(0x1f); // NV_ERR_INVALID_ARGUMENT
         }
         for slot in self.routes.iter_mut() {
@@ -574,7 +672,10 @@ impl NvswitchRoutingTable {
         if !self.caps.supports_multicast_fla || self.caps.sharp_version == 0 {
             return Err(NvStatus(0x56)); // NV_ERR_NOT_SUPPORTED
         }
-        if mc_fla_size == 0 || member_port_mask == 0 {
+        if mc_fla_size == 0
+            || member_port_mask == 0
+            || mc_fla_base.checked_add(mc_fla_size).is_none()
+        {
             return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
         }
         for (idx, slot) in self.sharp_groups.iter_mut().enumerate() {
@@ -717,6 +818,23 @@ mod tests {
         assert_eq!(
             willow.alloc_sharp_group(0x1000, 0x1000, 1, 1),
             Err(NvStatus(0x56))
+        );
+
+        // Overflowing FLA / MC-FLA ranges are rejected with INVALID_ARGUMENT (0x1f).
+        assert_eq!(
+            rt.install_fla_route(NvswitchFlaRoute {
+                valid: true,
+                fla_base: u64::MAX - 0x100,
+                fla_size: 0x1000,
+                target_node_id: 1,
+                target_gpu_id: 1,
+                egress_port_mask: 1,
+            }),
+            NvStatus(0x1f)
+        );
+        assert_eq!(
+            rt.alloc_sharp_group(u64::MAX - 0x100, 0x1000, 1, 1),
+            Err(NvStatus(0x1f))
         );
     }
 }

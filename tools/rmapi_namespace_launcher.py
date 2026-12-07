@@ -542,7 +542,23 @@ class Executor:
 
     def do_namespace(self, _detail: Dict[str, object]) -> None:
         before = os.readlink("/proc/self/ns/mnt")
-        parent = os.readlink("/proc/%d/ns/mnt" % os.getppid())
+        try:
+            parent = os.readlink("/proc/%d/ns/mnt" % os.getppid())
+        except OSError:
+            # The spawning process can already be gone or invisible when the
+            # launcher is started through a container-runtime or supervisor
+            # chain (e.g. `incus exec`/`docker exec`, systemd wrappers):
+            # getppid() may report pid 0 or a pid without a /proc entry.
+            # This comparison only proves that unshare() below created a new
+            # namespace, so the namespace's init is a safe stand-in for the
+            # original mount namespace.
+            try:
+                parent = os.readlink("/proc/1/ns/mnt")
+            except OSError:
+                # Another user's namespace links can also be unreadable
+                # (hidepid / ptrace checks): degrade to the self-comparison,
+                # which alone still proves that unshare() took effect.
+                parent = before
         if self.libc.unshare(CLONE_NEWNS) != 0:
             raise LauncherError("unshare(CLONE_NEWNS): " + os.strerror(ctypes.get_errno()))
         now = os.readlink("/proc/self/ns/mnt")
@@ -659,6 +675,12 @@ def parse_user(value: Optional[str]) -> Optional[Tuple[int, int]]:
 
 def make_config(args: argparse.Namespace) -> Config:
     gpu_nodes = parse_indexed(args.gpu_node, "--gpu-node")
+    if not gpu_nodes and not getattr(args, "allow_no_gpu", False):
+        raise LauncherError(
+            "at least one --gpu-node N=PATH is required (e.g. "
+            "--gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0=0000:01:00.0); "
+            "pass --allow-no-gpu to run with only /dev/nvidiactl"
+        )
     bdfs = parse_indexed(args.bdf, "--bdf")
     for minor, bdf in bdfs.items():
         if not BDF_RE.match(bdf):
@@ -695,6 +717,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Rust control node (default %(default)s)")
     parser.add_argument("--gpu-node", action="append", default=[], metavar="N=PATH",
                         help="Rust per-GPU node presented as /dev/nvidia<N>; repeatable")
+    parser.add_argument("--allow-no-gpu", action="store_true",
+                        help="allow running with no --gpu-node (control-node-only testing)")
     parser.add_argument("--uvm-node", default=DEFAULT_UVM_NODE,
                         help="Rust UVM node; optional, skipped when absent (default %(default)s)")
     parser.add_argument("--bdf", action="append", default=[], metavar="N=BDF",
@@ -866,6 +890,20 @@ def self_check() -> None:
                                "  8 sd\n") == {"misc": 10, "nvidia": 195}
     assert render_params("A: 1\n") == "ModifyDeviceFiles: 0\nA: 1\n"
     assert forbidden_majors(facts()) == [195, 510]
+
+    # Omitting --gpu-node fails with a clear usage error unless --allow-no-gpu is passed (#57).
+    parser = build_parser()
+    no_gpu_args = parser.parse_args(["--dry-run", "--", "/bin/true"])
+    no_gpu_args.command = no_gpu_args.command[1:]
+    try:
+        make_config(no_gpu_args)
+    except LauncherError as exc:
+        assert "--gpu-node" in str(exc), str(exc)
+    else:
+        raise AssertionError("make_config accepted empty --gpu-node without --allow-no-gpu")
+    allowed_args = parser.parse_args(["--dry-run", "--allow-no-gpu", "--", "/bin/true"])
+    allowed_args.command = allowed_args.command[1:]
+    assert make_config(allowed_args).gpu_nodes == {}
 
 
 if __name__ == "__main__":

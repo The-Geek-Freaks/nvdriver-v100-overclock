@@ -28,7 +28,7 @@ pub struct Route {
     pub heap: bool,
 }
 
-const fn route(
+pub const fn route(
     command: u32,
     name: &'static str,
     size: usize,
@@ -299,7 +299,7 @@ pub const EXT_ROUTES: [Route; 28] = [
         "UVM_TOOLS_INIT_EVENT_TRACKER",
         0x38,
         0x30,
-        true,
+        false,
         false,
     ),
     route(
@@ -307,7 +307,7 @@ pub const EXT_ROUTES: [Route; 28] = [
         "UVM_TOOLS_SET_NOTIFICATION_THRESHOLD",
         0x08,
         0x04,
-        true,
+        false,
         false,
     ),
     route(
@@ -315,7 +315,7 @@ pub const EXT_ROUTES: [Route; 28] = [
         "UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS",
         0x10,
         0x08,
-        true,
+        false,
         false,
     ),
     route(
@@ -323,17 +323,17 @@ pub const EXT_ROUTES: [Route; 28] = [
         "UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS",
         0x10,
         0x08,
-        true,
+        false,
         false,
     ),
-    route(0x3c, "UVM_TOOLS_ENABLE_COUNTERS", 0x10, 0x08, true, false),
-    route(0x3d, "UVM_TOOLS_DISABLE_COUNTERS", 0x10, 0x08, true, false),
+    route(0x3c, "UVM_TOOLS_ENABLE_COUNTERS", 0x10, 0x08, false, false),
+    route(0x3d, "UVM_TOOLS_DISABLE_COUNTERS", 0x10, 0x08, false, false),
     route(
         0x4c,
         "UVM_TOOLS_INIT_EVENT_TRACKER_V2",
         0x38,
         0x30,
-        true,
+        false,
         false,
     ),
     route(0x7ff, "UVM_IS_8_SUPPORTED", 0x08, 0x04, true, false),
@@ -344,6 +344,30 @@ pub fn route_of(command: u32) -> Option<&'static Route> {
         .iter()
         .chain(EXT_ROUTES.iter())
         .find(|route| route.command == command)
+}
+
+/// The route of `command` under the active RM API (see `rmapi::abi`).
+pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Route> {
+    match abi {
+        crate::rmapi::abi::Abi::R580 => route_of(command),
+        // a GMCAPI release: the profile's routes (blocks that changed, new commands), its removed commands
+        // unknown, everything else as 580.178.04 (`tools/driver_profile.py`, from the release's `uvm_ioctl.h`)
+        crate::rmapi::abi::Abi::Gmc => {
+            let uvm = &crate::profile::current().uvm;
+            if uvm.removed.contains(&command) {
+                return None;
+            }
+            uvm.routes
+                .iter()
+                .find(|route| route.command == command)
+                .or_else(|| route_of(command))
+        }
+    }
+}
+
+/// [`route_in`] for the interface the driver presents.
+pub fn route_active(command: u32) -> Option<&'static Route> {
+    route_in(crate::rmapi::abi::current(), command)
 }
 
 /// Linux error numbers the module returns from the system call itself.
@@ -394,6 +418,44 @@ impl MappingAttributes {
             format_type: get32(block, offset + 0x18),
             element_bits: get32(block, offset + 0x1c),
             compression_type: get32(block, offset + 0x20),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uvm_tools_device_ioctls_do_not_require_va_space() {
+        // Matches stock uvm_tools.c:675-681 (UVM_ROUTE_CMD_STACK_NO_INIT_CHECK).
+        for cmd in [
+            UVM_TOOLS_INIT_EVENT_TRACKER,
+            UVM_TOOLS_SET_NOTIFICATION_THRESHOLD,
+            UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS,
+            UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS,
+            UVM_TOOLS_ENABLE_COUNTERS,
+            UVM_TOOLS_DISABLE_COUNTERS,
+            UVM_TOOLS_INIT_EVENT_TRACKER_V2,
+        ] {
+            let r = route_of(cmd).expect("tools route must exist");
+            assert!(
+                !r.needs_va_space,
+                "{} must not require UVM_INITIALIZE",
+                r.name
+            );
+        }
+
+        // Main-device tools ioctls in uvm.c remain VA-space-bound (UVM_ROUTE_CMD_STACK_INIT_CHECK).
+        for cmd in [
+            UVM_TOOLS_READ_PROCESS_MEMORY,
+            UVM_TOOLS_WRITE_PROCESS_MEMORY,
+            UVM_TOOLS_GET_PROCESSOR_UUID_TABLE,
+            UVM_TOOLS_FLUSH_EVENTS,
+            UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2,
+        ] {
+            let r = route_of(cmd).expect("main-device tools route must exist");
+            assert!(r.needs_va_space, "{} must require UVM_INITIALIZE", r.name);
         }
     }
 }
