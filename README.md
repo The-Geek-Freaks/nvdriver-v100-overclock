@@ -210,6 +210,7 @@ You need the NVIDIA driver installed once more, to capture the seeds.
 | `v100_p0_rail_extra_uv` | 0 | rail voltage above the curve point, capped under the PMU's limit |
 | `v100_hbm_ndiv` | 82 | HBM2 clock target (65 = 877.5 MHz, 82 = 1107 MHz) |
 | `v100_hbm_max_ndiv` | 82 | upper bound for the HBM2 target, at most 85 (1147.5 MHz) |
+| `v100_internal_vram_mb` | 512 | MiB at the top of each V100's VRAM kept for the driver itself (192..1024, 0 = default; needs a module reload); the rest is the CUDA heap |
 | `v100_vf_period` | 1 | seconds between two readings of the PMU's curve |
 | `v100_vf_settle` | 1 | readings in a row before a new curve point is applied |
 | `v100_pmu_seed` | 1 | use a card's seed when one is installed |

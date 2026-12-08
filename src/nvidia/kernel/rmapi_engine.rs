@@ -48,6 +48,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
@@ -277,6 +278,9 @@ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
+/// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
+const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
+const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -430,6 +434,14 @@ pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
     nv_rs_core::mmu::vram::gv100_vram_window(vram_usable)
 }
 
+/// Window for the module parameter `v100_internal_vram_mb` (default 512 = [`gv100_vram_window`]).
+/// The parameter is read-only after load, so every caller sees the same value.
+pub(crate) fn gv100_vram_window_live(vram_usable: u64) -> (u64, u64, u64) {
+    nv_rs_core::mmu::vram::gv100_vram_window_with_reserve(vram_usable, unsafe {
+        nv_rs_v100_internal_vram_mb()
+    })
+}
+
 #[derive(Clone, Copy)]
 struct PascalUserdBar1 {
     data: u64,
@@ -453,6 +465,8 @@ pub struct LiveEngine {
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     pub vram_floor: u64,
+    /// End of the `[vram_floor, vram_window_end)` range that `flush_tlb_checked` treats as VRAM.
+    pub vram_window_end: u64,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -542,6 +556,7 @@ impl LiveEngine {
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
+            vram_window_end: 0x8_0000_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
@@ -2112,9 +2127,10 @@ impl LiveEngine {
         self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
-        let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
+        let (vram_cursor, vram_floor, _) = gv100_vram_window_live(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.vram_window_end = vram_cursor.saturating_add(0x0300_0000);
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -2192,6 +2208,34 @@ impl LiveEngine {
             self.init_scrub_ce(runlists);
             self.extend_bar1_identity_map(vram_usable);
         }
+        self.note_internal_window();
+    }
+
+    /// Bytes handed out by `alloc_vram` since `activate` (the window is never returned to).
+    fn internal_window_used_bytes(&self) -> u64 {
+        self.vram_window_end
+            .saturating_sub(0x0300_0000)
+            .saturating_sub(self.vram_cursor)
+    }
+
+    /// Read-only diagnostic: logs window size and bytes used (KiB) as two bring-up notes.
+    fn note_internal_window(&self) {
+        if self.pci.is_null() {
+            return;
+        }
+        let kib = |bytes: u64| (bytes >> 10).min(u64::from(u32::MAX)) as u32;
+        let size = self
+            .vram_window_end
+            .saturating_sub(0x0300_0000)
+            .saturating_sub(self.vram_floor);
+        unsafe {
+            nv_rs_bringup_note(self.pci, NOTE_INTERNAL_WINDOW_SIZE_KIB, kib(size));
+            nv_rs_bringup_note(
+                self.pci,
+                NOTE_INTERNAL_WINDOW_USED_KIB,
+                kib(self.internal_window_used_bytes()),
+            );
+        }
     }
 
     /// Extends GV100 BAR1's 1:1 2 MiB huge-page identity map beyond `bar1_bringup`'s initial
@@ -2250,7 +2294,7 @@ impl LiveEngine {
             return;
         }
 
-        let (_, _, video_last) = gv100_vram_window(vram_usable);
+        let (_, _, video_last) = gv100_vram_window_live(vram_usable);
         let max_phys = aperture.saturating_sub(self.bar1_identity_base) & !0x1f_ffff;
         let target_phys = video_last
             .saturating_add(1)
@@ -2905,6 +2949,9 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) {
+        if self.active {
+            self.note_internal_window();
+        }
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();
@@ -3115,8 +3162,7 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pdb_phys == 0 {
             return Err(status::INVALID_STATE);
         }
-        let pdb_in_vram = pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+        let pdb_in_vram = pdb_phys >= self.vram_floor && pdb_phys < self.vram_window_end;
         let pdb_is_sysmem = !pdb_in_vram;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
@@ -3693,6 +3739,8 @@ impl LiveEngine {
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
+        // Legacy (Maxwell/Pascal) keeps the historical `floor + 512 MiB` bound of `flush_tlb_checked`.
+        self.vram_window_end = floor.saturating_add(512 * 1024 * 1024);
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
