@@ -1,13 +1,14 @@
 # Benchmark runs
 
-Everything measured for this fork on 3, 4 and 7 December 2026, on one machine:
+Everything measured for this fork on 3, 4, 7 and 8 December 2026, on one machine:
 eight Tesla V100-SXM2-32GB (VBIOS 88.00.80.00.01) in a Supermicro
 SYS-4029GP-TVRT, kernel 6.18.38, NVIDIA userspace 580.173.02.
 
 The workload is one LLM service spanning all eight cards (DeepSeek V4.1 Flash,
 3-bit GGUF, tensor-parallel 4 x pipeline-parallel 2, speculative decoding with
 a draft model, a vLLM build tuned for the V100). It was the same container
-image for every run; only the kernel driver and the clocks changed.
+image for every run up to "Build 9 against build 8"; only the kernel driver and
+the clocks changed. The sections after it say what else changed.
 
 ## Standard benchmark
 
@@ -221,6 +222,83 @@ day-old one.
 Most runs on this page were taken minutes after a load and compare with each
 other. They do not compare with a service that has been up for a day.
 
+## Build 10 against build 9
+
+Build 10 is build 9 plus nvdriver pull request
+[#568](https://github.com/nvdriver/nvdriver/pull/568), which was still open
+upstream: system memory that CUDA asks to be cached by the GPU
+(`GPU_CACHEABLE`, among it CUDA's semaphore pool) is mapped cacheable, and the
+driver evicts the L2 when CUDA asks for it. Before, every semaphore operation
+went over PCIe instead of into the card's L2.
+
+- One CUDA graph node on one card: 1.044 µs with build 9, 0.783 µs with
+  build 10.
+- Standard benchmark at 1740 / 1107 MHz, the service 12 to 22 minutes after
+  the model load, three warm-up runs left out, six runs each: build 10
+  66.16 tok/s, build 9 65.70 (+0.7 %, about as large as the uncertainty).
+  Our service spends long in each kernel, so it gains little; workloads with
+  many small launches gain more (the pull request reports up to +12.7 % for
+  token generation on a Pascal card).
+- 248 short CUDA runs (62 of them killed mid-run), a memory checker over
+  486 GiB and 1028 L2 evictions without an error; the service's answers were
+  bit-identical to build 9's.
+
+## Build 11 and the driver's own memory
+
+Build 11 is build 10 plus the module parameter `v100_internal_vram_mb`: the
+memory at the top of each V100 that the driver keeps for its own page tables,
+channels and contexts. Builds up to 10 kept 512 MiB per card; `nvidia-smi`
+shows it as `memory.reserved`. The driver allocates from that window downwards
+and returns nothing until the module is loaded again.
+
+What the window held on 8 December (`dmesg | grep 'bringup note 4957000'`):
+15.0 MiB per card right after the module load, 16.3 MiB after one life of the
+service (model load, eight benchmark runs, prompts of 13,500 and 63,000
+tokens, shutdown). With `v100_internal_vram_mb=256` that leaves 192 MiB free in the
+window, enough for about 150 service starts between two module loads.
+
+| Build, reserve | Mean tok/s of the runs | Mean |
+|---|---|---:|
+| 10, 512 MiB | 77.0, 78.9, 80.9, 80.9, 79.1, 79.8 | 79.4 |
+| 11, 256 MiB | 76.7, 79.3, 79.6, 79.7, 79.5, 78.9, 80.9, 80.0 | 79.3 |
+
+Same speed, same answers: the first three greedy answers after the model
+load had the same checksums with both builds. The 256 MiB go to CUDA: on the
+four cards of the second pipeline stage, the fullest ones, the lowest free
+memory during the 63,000-token prompt was 528 MiB with build 11 (sampled once
+a second; not sampled with build 10).
+
+We tried to turn the 256 MiB into speed: the service keeps three more of its
+experts per layer on the cards instead of in host memory (61 instead of 64
+of 384 offloaded). It ran correctly (all integrity checks passed) and gave
+79.4 tok/s over five runs, no measurable gain, while the lowest free memory
+during the long prompts fell to 248 MiB (264 MiB with 127,500 tokens). We
+keep the memory as headroom instead.
+
+## Where the rest of the gain came from
+
+The runs in the two tables above are much faster than the ones further up.
+That is not the driver: on 7 and 8 December the service and the host were
+tuned while the driver changed little. Each step was measured against the
+step before, with the same benchmark, with the service at a comparable age
+(the gains do not add up exactly, because the age is never quite the same):
+
+| Change | Before | After |
+|---|---:|---:|
+| Starting point, build 9, 1710 / 1107 MHz, 7 December morning | | 63.7 |
+| ZFS ARC 25.6 GiB -> 48 GiB | 64.4 | 65.5 |
+| Core clock step 228 -> 233 (1710 -> 1740 MHz target) | 63.7 | 64.4 |
+| Build 9 -> build 10 | 65.7 | 66.2 |
+| Workers bound to the socket of their cards while they load (`contrib/unraid/numapin.sh`) | 64.4 to 65.5 | 68.5 to 68.9 |
+| Model file read in random 144-byte rows moved to a ZFS dataset with `recordsize=4K` | 68.5 | 71.3 |
+| vLLM service: evicted expert chosen by a decaying use count instead of least recently used, 64 instead of 69 experts per layer offloaded | 71.7 | 77.8 |
+| vLLM service: evicted experts written back to host memory while the last stage waits for the first, instead of inside the decode step | 77.8 | 79.4 |
+
+The two service changes are in our vLLM build, not in this repository. The
+first two host changes are specific to this service, which reads about 10 MiB
+per token from a 103 GiB file and pins 20.7 GiB of offloaded weights in host
+memory; with a different workload they may do nothing.
+
 ## What these numbers do not show
 
 - One machine, one model, one day. Other workloads weigh core and memory
@@ -232,6 +310,8 @@ other. They do not compare with a service that has been up for a day.
 - Stability over days. After 14 hours at the 1740 MHz target, mostly idle,
   the first request of the morning ended in GPU page faults and an outage
   (see [GV100_PMU_VF.md](GV100_PMU_VF.md#what-went-wrong-on-the-way)). The
-  server has run 1710 / 1107 MHz since and went down the same way once more
-  on 6 December. Build 9 carries nvdriver's changes for what the kernel log
-  showed that day; it has not yet run for days.
+  server then ran 1710 / 1107 MHz and went down the same way once more on
+  6 December. Build 9 carries nvdriver's changes for what the kernel log
+  showed that day. Since 7 December 11:55 the server runs the 1740 MHz target
+  again, with builds 9, 10 and 11, without an outage so far; that is a day
+  and a half, not days.

@@ -90,7 +90,8 @@ there: the last 13 % of core clock cost about 37 % more power for about 7 %
 more tokens. Idle, the difference is smaller (1045 W at 1530 MHz, 1233 W at
 the top). If you pay for the power yourself, 1530 to 1650 MHz with the fast
 memory clock is the efficient place to be. We ran the top of the curve for a
-day and now run 1710 / 1107 MHz, for the reason given further down.
+day, then 1710 / 1107 MHz after an outage (further down), and since
+7 December the top of the curve again.
 
 ## How it works
 
@@ -149,6 +150,15 @@ The full description, with the evidence for each step, is in
   and reloads the driver when it has to: [contrib/unraid](contrib/unraid/README.md).
 - **Read-only tools** for the PMU: seed capture, check and diff, and a tracer
   for the PMU command queues of the original driver.
+- **nvdriver pull request [#568](https://github.com/nvdriver/nvdriver/pull/568)
+  ahead of upstream:** system memory that CUDA wants cached by the GPU (its
+  semaphore pool among it) is mapped cacheable, and the L2 is evicted when
+  CUDA asks. One CUDA graph node went from 1.044 to 0.783 µs on a V100; our
+  LLM service gained 0.7 % ([docs/BENCHMARK.md](docs/BENCHMARK.md#build-10-against-build-9)).
+- **A smaller driver reserve.** `v100_internal_vram_mb` sets how much memory
+  at the top of each V100 the driver keeps for itself (512 MiB as before by
+  default). Ours used 16 MiB of it; with 256 the other 256 MiB per card go
+  to CUDA ([docs/BENCHMARK.md](docs/BENCHMARK.md#build-11-and-the-drivers-own-memory)).
 
 Everything else is nvdriver, merged up to its master of 7 December 2026
 (`cf955f97`): see [README.upstream.md](README.upstream.md) for the driver
@@ -231,9 +241,10 @@ You need the NVIDIA driver installed once more, to capture the seeds.
   [#260](https://github.com/nvdriver/nvdriver/issues/260)), and the fork has
   those changes with its merge of 7 December 2026. The log of the first
   night was gone before we looked, so we do not know that it began the same
-  way. Whether the merge ends the outages, and whether 1740 MHz holds
-  overnight, takes days to show; until then our server runs 1710 / 1107 MHz
-  (+11 %), where the rail sits 40 to 100 mV under the PMU's ceiling. Do not
+  way. Since 7 December our server runs the 1740 MHz target again with the
+  merged driver, without an outage so far; whether that holds takes more
+  than the day and a half it has run. 1710 / 1107 MHz (+11 %), where the
+  rail sits 40 to 100 mV under the PMU's ceiling, is the cautious choice. Do not
   use v0.2.0-v100.1 or .2: there a bug ended the voltage following of a card
   for good.
 - **One failure costs a restart.** A PMU that receives a command it rejects

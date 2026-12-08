@@ -1,8 +1,9 @@
 # GV100: voltage and clocks through the PMU, in the original's order
 
-Status 2026-12-07 (build 9, the fork merged with nvdriver master of that
-day). Evidence classes as in `AGENTS.md`: [O] observed on the original
-driver, [H] executed by `nvidia_rs` on hardware.
+Status 2026-12-08 (build 11: the fork merged with nvdriver master of
+7 December, nvdriver pull request #568, `v100_internal_vram_mb`). Evidence
+classes as in `AGENTS.md`: [O] observed on the original driver, [H] executed
+by `nvidia_rs` on hardware.
 
 ## What it does
 
@@ -176,8 +177,8 @@ shared, all eight cards stepped down the ladder to 877.5 MHz within seconds.
   right before; since build 9 a page fault no longer does that. Whether the
   scrub channel can still get stuck after a fault has not been seen either
   way, and build 9 has not yet run for days.
-- No operating point above the original's 1530 MHz has run for more than a
-  day yet.
+- The 1740 MHz target has run since 7 December 11:55 (builds 9, 10 and 11)
+  without an outage: a day and a half on 8 December, not yet days.
 - Power: the PMGR groups are loaded but the PMGR load command is not sent, so
   the PMU does not enforce a board power limit, and the PWR_DEVICE copy-out is
   not read, so `nvidia-smi` shows no power. nvdriver's own PMU power path

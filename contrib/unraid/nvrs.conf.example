@@ -20,4 +20,6 @@ MIN_GPC_MHZ=1500
 # userspace libraries on the server. The clocks below are the original's own
 # maximum for a V100 (1530 MHz core) and the V100S factory memory clock
 # (1107 MHz); see docs/GV100_PMU_VF.md before going past them.
+# v100_internal_vram_mb=256 (not set below) halves the memory the driver keeps
+# per card; see "Driver memory per card" in README.md.
 MODULE_ARGS="pci_target=* runtime_engines=1 driver_version=580.173.02 v100_p0_gpc_max_ndiv=204 v100_p0_gpc_ndiv=204 v100_hbm_ndiv=82"

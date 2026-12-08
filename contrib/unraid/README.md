@@ -19,6 +19,7 @@ Tesla V100-SXM2-32GB. Nothing else has run this.
 | `prepare-kernel-tree.sh` | makes a build tree for the Unraid kernel, which ships without headers |
 | `keepwarm.sh` | keeps a model service loaded and warm, reloads the driver when the service cannot load |
 | `keepwarm.conf.example` | its settings |
+| `numapin.sh` | keeps the workers of a pipeline-parallel vLLM service on the socket of their cards |
 
 ## Setup
 
@@ -111,6 +112,40 @@ Install `keepwarm.sh` and a `keepwarm.conf` next to `nvrs-boot.sh` and add to
 `keepwarm.sh status` shows what it saw last; its log is
 `/var/log/keepwarm.log`. Before you stop the containers yourself:
 `touch /var/run/keepwarm.hold`, and remove the file when you are done.
+
+## Two sockets: where the workers' memory lands
+
+On a two-socket board the cards hang on different sockets (here cards 0 to 3
+on node 0, cards 4 to 7 on node 1). A service whose workers start without a
+CPU binding gets its memory on whichever socket the scheduler picked, and
+host memory that a worker pins through the driver stays there. On this server
+that decided about 4 % of the tokens per second, by chance per service start
+(`docs/BENCHMARK.md`).
+
+`numapin.sh` binds each worker to the CPUs of its cards' socket as soon as the
+process appears, so the kernel allocates its memory there. It matches vLLM's
+worker names with pipeline parallelism (`VLLM::Worker_PP0_TP0` ...); adapt the
+pattern and the mapping in the script to your service. Add to
+`/boot/config/go`, before the line that starts `keepwarm.sh`:
+
+    setsid /bin/bash /boot/config/nvdriver/numapin.sh >/dev/null 2>&1 &
+
+Check after a start: `grep <name of the pinned memory> /proc/<worker pid>/numa_maps`
+shows the pages per node (`N0=`, `N1=`).
+
+## Driver memory per card
+
+`nvidia_rs` keeps the top of each V100's memory for itself: 512 MiB by
+default, shown by `nvidia-smi` as `memory.reserved`. It allocates from that
+window downwards and returns nothing until the module is loaded again. On
+this server one life of an eight-card service took 1.25 MiB of it per card on
+top of 15 MiB at load, so `v100_internal_vram_mb=256` in `MODULE_ARGS` gives
+256 MiB per card back to CUDA with room for about 150 service starts between
+two module loads. `dmesg | grep 'bringup note 4957000'` shows the window
+(`...01`, KiB) and what is used (`...02`, KiB) at load and at unload. Should
+a service no longer come up after many restarts, `nvrs-boot.sh reload` empties
+the window; `keepwarm.sh` reloads by itself when the service keeps restarting.
+Running the window empty was not tried here.
 
 ## Going back
 

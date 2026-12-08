@@ -6,6 +6,28 @@ This file is upstream's engineering log and is kept as upstream wrote it. The fo
 state is in `docs/GV100_PMU_VF.md` and `docs/BENCHMARK.md`; hardware runs on the fork's
 8x V100-SXM2-32GB host are noted here, newest first.
 
+- **2026-12-08, build 11 (build 10 plus `v100_internal_vram_mb`, commit `be99f9d3`):**
+  module SHA-256 `a46edc935733ae6a8ea3f9b8b9da318b4e3a554f69bf4a8d74a688a941e1679a`,
+  srcversion `731977FDCC85DF3E6D19C90`. Offline: 1993 host tests, `check_kernel_module.py`,
+  return-thunk coverage and the exported-symbol check passed. The parameter sets the
+  driver's own window at the top of each GV100's VRAM (`gv100_vram_window`, default
+  512 MiB as before, clamped to 192..1024); `flush_tlb_checked` now takes the window end
+  from the engine instead of `floor + 512 MiB`; bring-up notes `0x4957_0001`/`0x4957_0002`
+  log window size and used KiB at activate and deactivate. Loaded through
+  `nvrs-boot.sh reload` with `v100_internal_vram_mb=256` (11 s, 8 GPUs, 1740 / 1107 MHz):
+  `memory.reserved` 256 MiB per card, window 208 MiB, 15.1 MiB used after load and
+  16.3 MiB at unload after one life of the LLM service. Standard benchmark 79.3 tok/s
+  (8 runs) against 79.4 with build 10 (6 runs), first three greedy answers after the
+  model load identical to build 10's, no bad kernel line, taint unchanged. Way back:
+  `nvidia_rs.ko.build10` and `nvrs.conf` without the parameter, then reload.
+- **2026-12-07, build 10 (build 9 plus nvdriver PR #568, merge `55555425`):** module
+  SHA-256 `d782bbd32b725bce0b2ac5f70aecbe14fa78df4ba00bf726621e0ec428d85367`,
+  srcversion `E37ABCDBDE2C396A6790E88`. 1993 host tests and the module gate passed.
+  CUDA graph node 1.044 -> 0.783 µs (one card), 248 short CUDA runs (62 killed) and a
+  486 GiB memory check without an error, 1028 L2 evictions without an error, answers
+  bit-identical to build 9. Standard benchmark at the same service age: 66.16 against
+  65.70 tok/s (+0.7 %). In service since 2026-12-07 18:22, at core step 233 (1740 MHz
+  target) since 11:55 that day; no outage up to build 11.
 - **2026-12-07, build 9 (merge of nvdriver master `cf955f97`, commit `d9ccd851`):** module
   SHA-256 `2549a4d0d2c288f58bc11556bab5b33a05c8fcf7fd1bc1641d226a0e484b4ff1`, built for
   6.18.38-Unraid. Offline: 1962 host tests, clippy, `check_kernel_module.py` (largest stack
