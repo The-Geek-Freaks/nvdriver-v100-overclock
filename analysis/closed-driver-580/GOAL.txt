@@ -1,6 +1,6 @@
 Completely replicate all logic for all hardware supported by the original
 NVIDIA 580.178.04 Linux kernel driver in the standalone Rust replacement
-(/home/geodd/nvidia-driver-rs), using REA decompilation and binary analysis to
+(/home/<dev>/nvidia-driver-rs), using REA decompilation and binary analysis to
 plan and verify exact behavioral parity across every GPU architecture, HAL,
 class/control table, GSP-RM and non-GSP boot path, UVM, multi-GPU, NVLink,
 display, power, and reset/recovery.
@@ -11,11 +11,11 @@ after Milestone 1, continue systematically until full logic parity across all
 hardware supported by 580.178.04 is achieved.
 
 Start by reading AGENTS.md (which contains both REA exact-logic parity rules
-and geodd03 machine safety rules), HANDOFF.md, reports/parity-ledger.json and
+and <host> machine safety rules), HANDOFF.md, reports/parity-ledger.json and
 the dossiers under analysis/closed-driver-580/. Check running processes, kernel
 taint/oops bits, loaded modules and GPU bindings before changing anything. The
 full objective and evidence rules are in
-/home/geodd/.codex/attachments/7c09fdfa-ab93-4463-882d-9115ac7726d1/pasted-text-1.txt
+/home/<dev>/.codex/attachments/7c09fdfa-ab93-4463-882d-9115ac7726d1/pasted-text-1.txt
 and still apply in full; V100 native-hello execution is Milestone 1, not the scope.
 
 Current verified baseline (2026-11-24 20:32 UTC)

@@ -138,8 +138,8 @@ for a *lower* 905 mV (NDIV 183 = 1372.5 MHz), so the payload differs from the 95
 
 | Host | GPU | Kernel | `dmesg` |
 |---|---|---|---|
-| 10.1.1.200 | Tesla V100-**PCIE**-32GB (`10de:1db6`) | `7.0.0-44-generic` | `GV100 PMU VOLT gpu=0x00000200 load=0xd6d6d6d6 get=0x56 set=0xffff uv=830000->905000 vid0_pwm1=0x000` |
-| 10.1.1.122 | Tesla V100-**SXM2**-32GB (`10de:1db5`) | `6.8.0-151-generic` | `GV100 PMU VOLT gpu=0x00000100 load=0xd6d6d6d6 get=0x56 set=0xffff uv=830000->905000 vid0_pwm1=0x000` |
+| <host-a> | Tesla V100-**PCIE**-32GB (`10de:1db6`) | `7.0.0-44-generic` | `GV100 PMU VOLT gpu=0x00000200 load=0xd6d6d6d6 get=0x56 set=0xffff uv=830000->905000 vid0_pwm1=0x000` |
+| <host-b> | Tesla V100-**SXM2**-32GB (`10de:1db5`) | `6.8.0-151-generic` | `GV100 PMU VOLT gpu=0x00000100 load=0xd6d6d6d6 get=0x56 set=0xffff uv=830000->905000 vid0_pwm1=0x000` |
 
 Both then log `GV100 P0 boost active: GPC 555.0 -> 1290.0 MHz, XBAR 1380.0 MHz` and report
 `clocks.sm = 1290`, while `v100_p0_gpc_ndiv=183` and `v100_p0_volt_uv=905000` are confirmed loaded

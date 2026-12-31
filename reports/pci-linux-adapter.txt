@@ -15,7 +15,7 @@ nor constructs a DMA context, starts engines, uploads firmware or claims CUDA
 readiness. No physical binding has been tested in this implementation.
 
 Source corroboration:
-/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-pci.c
+/home/<dev>/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-pci.c
 Original order: PCI admission, enable, validate BAR0, reserve resource, install
 state, conservative DMA mask, chip/HAL selection, remaining BAR setup, master.
 The new lease preserves ownership but does not reproduce every original probe

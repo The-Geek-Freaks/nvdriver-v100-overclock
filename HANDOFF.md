@@ -70,7 +70,7 @@ file is the current entry point; go to the history file for detail on any item.
   - **620.70.06 MCTP + NVDM + GMCAPI GSP-RM Transport (`src/nvidia/src/gpu/gsp_rpc.rs`, `gsp_transport.rs`, `gsp_image.rs`, `gsp_boot.rs`, `kernel/gsp_bringup.rs`):**
     - Added `GspAbiVersion::{R580, R620}` (`DEFAULT_GSP_ABI = R620`, runtime `gsp_abi` module param in `rmapi_node.c`), 620.70.06 MCTP/NVDM message queue framing (`MCTP_MAGIC`/`MCTP_MAGIC_SEEN`, `mctp_create_transport_header`, `mctp_create_nvdm_header`, `NVDM_TYPE_RM_RPC = 0x25`, `NVDM_TYPE_GMCAPI = 0x26`, 24B plaintext / 40B CC-encrypted headers), 40-byte `GMCAPI_HEADER` (`GSP_INIT`/`EXEC_GENERIC_BOOTLOADER`/`EXEC_HS_BINARY`/`GSP_SUSPEND`/`GSP_RESUME_DONE`), 620.70.06 RPC/event enums (`NUM_FUNCTIONS_620 = 233`, `NUM_EVENTS_620 = 0x102e`), `GspFwWprMeta` `pagingConfig` (`+0xf2`) + `MULTI_GPU_NVLE` (`1 << 3`), and `nvidia/620.70.06/gsp_{tu10x,ga10x}.bin` firmware paths.
   - **Rubin (`GR100`, `PMC_BOOT_42 = 0x1c`) Architecture Support (`src/nvidia/src/gpu/chip_arch.rs` + HALs):** Added `ArchFamily::Rubin` (`MmuFormat::Ver3`, GSP-RM).
-  - **Compiler-Exact C-Header Verification (`tools/oracle_gsp_620.py`):** Compiled probe directly against `/home/geodd/open-gpu-kernel-modules` (`620.70.06`) headers (`mctp_format.h`, `nvdm_format.h`, `gmcapi_base.h`, `gsp_fw_wpr_meta.h`, `rpc_global_enums.h`): **19/19 PASS, 0 diffs**.
+  - **Compiler-Exact C-Header Verification (`tools/oracle_gsp_620.py`):** Compiled probe directly against `/home/<dev>/open-gpu-kernel-modules` (`620.70.06`) headers (`mctp_format.h`, `nvdm_format.h`, `gmcapi_base.h`, `gsp_fw_wpr_meta.h`, `rpc_global_enums.h`): **19/19 PASS, 0 diffs**.
 
 ### Previous milestone (2026-11-28 02:06 UTC)
 
@@ -315,7 +315,7 @@ file is the current entry point; go to the history file for detail on any item.
   NVIDIA 580.178.04, end to end. First milestone: `target/hardware-hello/native-hello` runs on one
   Tesla V100 through `nvidia_rs` with verified output. The user's goal text is in
   `analysis/closed-driver-580/GOAL.txt`; the full objective and evidence rules are in
-  `/home/geodd/.codex/attachments/7c09fdfa-ab93-4463-882d-9115ac7726d1/pasted-text-1.txt`.
+  `/home/<dev>/.codex/attachments/7c09fdfa-ab93-4463-882d-9115ac7726d1/pasted-text-1.txt`.
 - **Hardware bring-up:** nine "bring-up levels" have run on a physical V100 (`0000:b3:00.0`) and
   match the original driver: engine reset, timer, BAR2 with placement computed from registers,
   the NVDEC firmware run, FIFO host load, graphics init/load/unload, ACR load and unlock (secure
@@ -340,7 +340,7 @@ file is the current entry point; go to the history file for detail on any item.
 
 1. `CLAUDE.md` in this directory. Mandatory machine-safety rules. Two incidents on this remote
    machine each needed a reboot; one needed a four-hour human power cycle.
-2. `/home/geodd/AGENTS.md` (general engineering rules for this home directory).
+2. `/home/<dev>/AGENTS.md` (general engineering rules for this home directory).
 3. This file, then `analysis/closed-driver-580/BRIEF.md` (evidence labels, REA tool rules).
 4. `reports/parity-ledger.json` (requirement 3, `gpu_initialization`, lists code and evidence).
 5. The dossier for whatever you are about to touch, under `analysis/closed-driver-580/`
@@ -359,7 +359,7 @@ Standing constraints from the user:
 
 ## 3. Machine and approvals
 
-Machine `geodd03`: Supermicro X11DGO-T, eight Tesla V100 (32 GiB), kernel 5.15.0-203-generic,
+Machine `<host>`: Supermicro X11DGO-T, eight Tesla V100 (32 GiB), kernel 5.15.0-203-generic,
 original driver 580.178.04 loaded and bound to all eight GPUs. State at 2026-11-23 23:07 UTC: up
 3 days 19 hours since the clean reboot of 2026-11-20, taint 12289 (no oops bit), no stuck driver
 tasks, `nvidia_rs` not loaded.
@@ -373,7 +373,7 @@ Hardening configured on 2026-11-19 (do not disarm; details in `CLAUDE.md`):
 - Noted, not changed: BMC power-restore policy is `always-off`.
 
 Hardware approvals from the user (also in the assistant memory directory
-`~/.claude/projects/-home-geodd-nvidia-driver-rs/memory/`):
+`~/.claude/projects/-home-<dev>-nvidia-driver-rs/memory/`):
 - **Standing:** bring-up levels may run on `0000:b3:00.0` without asking, provided the build
   passed the full validation list on a quiet tree and the original-driver CUDA baseline passes
   before and after. Run them only as `BRINGUP=<n> sh tools/post_reboot.sh --first-open`.
@@ -389,7 +389,7 @@ Hardware approvals from the user (also in the assistant memory directory
 Never: sysfs/bridge resets of a GPU (this crashed the original driver and hung the machine);
 mmiotrace across a workload (oopses on page-crossing copies).
 
-Second target host `10.1.1.200` (`msi-MS-7A20`, ssh user `msi`, repo `/home/msi/nvdriver`), recorded
+Second target host `<host-a>` (`<host-name>`, ssh user `<user>`, repo `/home/<user>/nvdriver`), recorded
 2026-12-02 11:30 UTC: one Tesla V100-PCIE-32GB (`0000:02:00.0`, PCI id `0x1db6`, admitted as
 `Route::Proprietary` in `src/nvidia/src/hardware/generated.rs:298`), kernel 7.0.0-44-generic,
 userspace 580.196.07, SecureBoot disabled (no MOK signing needed). It builds clean there:
@@ -417,11 +417,11 @@ which `install.sh` copies into `/lib/firmware`.
   nvidia)` and `nvidia_rs_modeset_bridge: exports duplicate symbol nvidia_get_rm_ops (owned by
   nvidia)`; with `blacklist nvidia` + `install nvidia /bin/false` in effect from the next boot the
   symbols are free. The reboot is therefore the first real test of the bridge path.
-  `/home/msi/nvdriver-install.sh` is the stop-and-release path for when the user accepts the
+  `/home/<user>/nvdriver-install.sh` is the stop-and-release path for when the user accepts the
   Strata restart.
 - `tools/validate_all.sh` on this host: 27 PASS, `cargo test --workspace` 983 passed / 0 failed,
   `clippy -D warnings` clean. Its 2 FAILs (`initramfs`, `live`) were only `sudo: a password is
-  required` from running detached, and 4 SKIPs are geodd03-only artifacts (`/home/geodd/...`).
+  required` from running detached, and 4 SKIPs are <host>-only artifacts (`/home/<dev>/...`).
 - `driver_version=` matters because the reported string defaults to 580.178.04
   (`kernel-open/nvidia/rmapi_node.c:314`); the firmware path constant is independent of it
   (`src/nvidia/kernel/firmware_pack.rs:10`). `nvidia_rs_modeset_bridge.ko` still hardcodes
@@ -442,8 +442,8 @@ which `install.sh` copies into `/lib/firmware`.
   `nvidia_rs` (the `distinct_diagnostic_module_name` gate forbids renaming it) and stock `nvidia.ko`
   cannot be loaded alongside (its `nvUvmInterface*` / `nvidia_get_rm_ops` exports collide with our
   bridges: *Exec format error*). The helper exits 1 before it ever reaches its capability path.
-  The gate is helper-version dependent: 10.1.1.122 (userspace 580.178.04, its own
-  `nvidia-modprobe`) initialises NVML with no wrapper at all, while 10.1.1.200 needed one for
+  The gate is helper-version dependent: <host-b> (userspace 580.178.04, its own
+  `nvidia-modprobe`) initialises NVML with no wrapper at all, while <host-a> needed one for
   615.71.09 / 620.70.10.
 - **Capability parity implemented in `kernel-open/nvidia/rmapi_node.c`** (stock `nv-caps.c` read
   from `nvidia-kernel-source-580.178.04` plus observation on a live 580.178.04 host): a chrdev
@@ -484,18 +484,18 @@ which `install.sh` copies into `/lib/firmware`.
   `rmmod: Module nvidia_rs is in use` with the GPU left unbound; Strata was restarted afterwards
   from its recorded command line.
 
-Second host `10.1.1.122` (`cloud`, ssh user `dee`, repo `/home/dee/nvdriver`), installed
+Second host `<host-b>` (`<host-name>`, ssh user `<user>`, repo `/home/<user>/nvdriver`), installed
 2026-12-03 02:50 UTC: one Tesla V100-SXM2-32GB (`0000:01:00.0`, PCI id `0x1db5`, admitted as
 `Route::Proprietary` in `src/nvidia/src/hardware/generated.rs:296`), kernel 6.8.0-151-generic,
 userspace 580.178.04 (the reference version, so no `driver_version=` override), SecureBoot
 disabled. `sudo env SKIP_VOLTA_FOREVER=1 ./install.sh` exited **0**: 6 `.ko` staged (`nvidia_rs`
 srcversion `A381906870D528F139DDAE3`, built == loaded), firmware extracted by the installer itself
 from `/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary` (digest `5269a23f…`, `gv100.fw`
-`681b0cee…` — identical to the pack built on 10.1.1.200), plus modprobe.d, modules-load.d, the udev
+`681b0cee…` — identical to the pack built on <host-a>), plus modprobe.d, modules-load.d, the udev
 rule and `nvdriver-devnodes.service` enabled. Strata (31.7 GiB) was left running, so stock `nvidia`
 keeps the GPU and the takeover happens on the next boot; the current `install.sh` says so instead of
 aborting (*"stock nvidia is still loaded; /dev/nvidia* not bound now"*) — the behaviour that broke
-the 10.1.1.200 run above.
+the <host-a> run above.
 - **The two conformance checkers could not read this kernel's stock modules:** Ubuntu's 6.8.0-151
   emits compact variable-length `__versions` records (`{u32 len; u32 crc; char name[]}`; 8417 bytes
   in `nvidia-uvm.ko`), while `modprobe --dump-modversions` (kmod 31) only understands the fixed
@@ -511,11 +511,11 @@ the 10.1.1.200 run above.
   `gpus/`; readelf rows matched by regex so a padded `[ 5]` index parses; an empty fallback parse
   keeps raising the original modprobe error; classic records are `MODULE_NAME_LEN` = 64 bytes —
   `unsigned long` CRC plus the name padded to the rest — verified to reproduce
-  `modprobe --dump-modversions` 287/287 on kernel 7.0.0-44). 10.1.1.200 and 10.1.1.122 were reset
+  `modprobe --dump-modversions` 287/287 on kernel 7.0.0-44). <host-a> and <host-b> were reset
   to upstream `afd40e8` with no local overrides and rebuilt from it.
 
-- **Both hosts on upstream HEAD `5879d3b3`, rebooted into it, verified 2026-12-04:** 10.1.1.200
-  (kernel 7.0.0-44, `nvidia_rs` srcversion `0CB7FFED2573DF873431A66`) and 10.1.1.122
+- **Both hosts on upstream HEAD `5879d3b3`, rebooted into it, verified 2026-12-04:** <host-a>
+  (kernel 7.0.0-44, `nvidia_rs` srcversion `0CB7FFED2573DF873431A66`) and <host-b>
   (kernel 6.8.0-151, `2DC12B734A9D1C17698B253`) each boot with `nvidia_rs` + both bridges +
   `nvidia_rs_drm` + `nvidia_rs_modeset` loaded, the GPU bound to `nvidia_rs`,
   `nvdriver-devnodes.service` active with four `/dev/nvidia*` bind mounts, `238 nvidia-caps` in
@@ -523,7 +523,7 @@ the 10.1.1.200 run above.
   stock, and taint **12288** — no `TAINT_PROPRIETARY_MODULE` bit, i.e. stock `nvidia` never
   loads. `nvidia-smi` succeeds on the first call on both; both run the user's Strata at ~31.6 GiB
   with HTTP 200.
-- **The `b764024` (#472) "no devices" regression does not reproduce at HEAD.** On 10.1.1.122 it
+- **The `b764024` (#472) "no devices" regression does not reproduce at HEAD.** On <host-b> it
   was persistent there (five attempts over ~2 min: `nvidia-smi` *No devices were found*, torch
   `Error 101: invalid device ordinal`), while `ca3d44e` — its direct parent — and `5879d3b3` both
   enumerate fine. One residual: right after an install the *first* NVML call returned *No devices
@@ -538,12 +538,12 @@ the 10.1.1.200 run above.
 - **The repository moved: `QuixiAI/nvdriver` → `nvdriver/nvdriver`** (`#520`). The `didiniao`
   token is an outside collaborator with `pull` only: pushing needs the fork, and creating an
   issue with `labels` fails with 403 — create it unlabelled.
-- **10.1.1.122 now unlocks the GV100 HBM clock too** (`v100_hbm_ndiv=82`, written live while
+- **<host-b> now unlocks the GV100 HBM clock too** (`v100_hbm_ndiv=82`, written live while
   Strata sat at 98 % utilisation: `GV100 HBM2 clock unlocked: 877.5 MHz -> 1107.0 MHz (NDIV 65 ->
   82, locked in 0 us)`, no interruption, HTTP stayed 200) and the option is persisted in
-  `/etc/modprobe.d/nvdriver.conf`. 10.1.1.200 carries
+  `/etc/modprobe.d/nvdriver.conf`. <host-a> carries
   `options nvidia_rs runtime_engines=1 pci_target=* driver_version=580.196.07 v100_hbm_ndiv=82`;
-  10.1.1.122 needs no `driver_version` because its userspace is the reference 580.178.04.
+  <host-b> needs no `driver_version` because its userspace is the reference 580.178.04.
 
 ## 4. State of the working tree (important)
 
@@ -730,7 +730,7 @@ Every piece of behaviour is established from the original object and proven befo
 3. Write a Unicorn harness `tools/check_*_binary.py` that executes the original instructions with
    real relocations and real binders, hooking only register access, time, diagnostics and
    cross-object services. It writes an oracle under `target/gpu-stage/` (or `target/rmapi/`,
-   `target/uvm/`). Interpreter: `/home/geodd/.local/opt/rea-python/bin/python`.
+   `target/uvm/`). Interpreter: `/home/<dev>/.local/opt/rea-python/bin/python`.
 4. Implement in the `no_std`, no-`unsafe` core crate `nv-rs-core` (`src/nvidia/src`) over a
    `Services`/`Io` trait. Outer `Err` means a provider was unavailable; the inner value is the
    executed original status.
@@ -744,7 +744,7 @@ Every piece of behaviour is established from the original object and proven befo
 7. Validate, then run on hardware, then record.
 
 Reference material:
-- Original object: `/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary`
+- Original object: `/home/<dev>/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary`
   (SHA-256 `5269a23f…6f4b`). Pseudocode export of all 59,501 functions:
   `.../decompiled/kernel-rm-all/` (inferred only). Public source of the same version:
   `.../reference/open-gpu-kernel-modules-580.178.04`.

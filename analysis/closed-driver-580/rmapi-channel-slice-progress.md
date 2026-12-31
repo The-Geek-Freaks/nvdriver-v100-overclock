@@ -27,7 +27,7 @@ Owner: rmapi channel-slice agent. Append-only; newest entry last. Each entry: do
 
 ## [oracle] 2026-11-20 entry 1 (oracle subagent: tools/check_rmapi_channel_binary.py, not yet created)
 - Done (scratch only, nothing in the repo yet; scratch dir
-  /tmp/claude-1000/-home-geodd-nvidia-driver-rs/d4beb143-bf05-4fb0-9cf1-9e82522d1c45/scratchpad/oracle/, files base.py x3.py x4.py):
+  /tmp/claude-1000/-home-<dev>-nvidia-driver-rs/d4beb143-bf05-4fb0-9cf1-9e82522d1c45/scratchpad/oracle/, files base.py x3.py x4.py):
   * On `check_rmapi_memory_binary.MemorySequence` the original's KernelFifo InitLocked `_nv040424rm`
     (GPU child +0x22d0; reads 0x2008) and OBJFIFO InitLocked `_nv028307rm` (GPU child +0x22d8; reads
     0x9140, writes 0x9100=1, 0x9140=1, not applied) both run to status 0 through `GpuSequence.stage`
@@ -85,7 +85,7 @@ Owner: rmapi channel-slice agent. Append-only; newest entry last. Each entry: do
 
 ## [oracle] 2026-11-20 entry 2: FIRST RECORD PUBLISHED (C3, C4, first half of C5)
 - Harness `tools/check_rmapi_channel_binary.py` (imports check_rmapi_memory_binary + check_uvm_gpu_ops2_binary,
-  edits neither). Regenerate: `/home/geodd/.local/opt/rea-python/bin/python tools/check_rmapi_channel_binary.py`
+  edits neither). Regenerate: `/home/<dev>/.local/opt/rea-python/bin/python tools/check_rmapi_channel_binary.py`
   (61 s); verify: same with `--check`; one case for development: `--only <function name> --summary [--print]`.
 - Record `target/rmapi/original-rmapi-channel.txt`, SHA-256
   b02f1921d7340c67a8498ae82a0d5d02132a93b1ff620b6a8cd561d7449b312d, 5,021 lines, 4 cases

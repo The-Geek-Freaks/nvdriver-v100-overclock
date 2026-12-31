@@ -88,7 +88,7 @@ Static reverse engineering of NVIDIA's closed-source **580.178.04** kernel binar
 
 ---
 
-## 3. Bare-Metal 8× Tesla V100-SXM2-32GB Milestone (`geodd03`)
+## 3. Bare-Metal 8× Tesla V100-SXM2-32GB Milestone (`<host>`)
 
 Measured live on an 8× Tesla V100-SXM2-32GB (256 GiB total HBM2) server running `nvidia_rs.ko` across all 8 GPUs (`nvdriver.service`, VBIOS `88.00.80.00.01` read live from PROM BIT `'B'` `BIOSDATA`, `TAINT = 12288` with zero kernel oops):
 
@@ -105,8 +105,8 @@ Measured live on an 8× Tesla V100-SXM2-32GB (256 GiB total HBM2) server running
 | **8-GPU Layer-Split `llama.cpp` (`-sm layer -ts 1/1/1/1/1/1/1/1`)** | **`30,169.8 tok/s` `pp512`**, **`492.28 tok/s` `tg128`** | Single-process 8-GPU split (**259,953 MiB** VRAM, VMM enabled), zero Xid/ECC errors |
 
 ### Notes & Remaining Investigation
-- **All-bin GPC default (`v100_p0_gpc_ndiv=172`, `1290 MHz`):** Two of eight V100s on `geodd03` (`GPU1`/`GPU3`) hit `SM_HWW_GLOBAL_ESR (0x419e84) = 0x1c01` at `1425 MHz` on boot voltage (`~0.83V`); defaulting to `1290 MHz` (`NDIV=172`, stock V100 base clock) makes all **8/8** silicon bins 100% stable across every 8-GPU workload, while golden-bin cards can opt into `v100_p0_gpc_ndiv=190` (`1425 MHz`).
+- **All-bin GPC default (`v100_p0_gpc_ndiv=172`, `1290 MHz`):** Two of eight V100s on `<host>` (`GPU1`/`GPU3`) hit `SM_HWW_GLOBAL_ESR (0x419e84) = 0x1c01` at `1425 MHz` on boot voltage (`~0.83V`); defaulting to `1290 MHz` (`NDIV=172`, stock V100 base clock) makes all **8/8** silicon bins 100% stable across every 8-GPU workload, while golden-bin cards can opt into `v100_p0_gpc_ndiv=190` (`1425 MHz`).
 - **Per-GPU `PGRAPH` reset on reload:** `gr_bringup::run` now checks for stale `PGRAPH_STATUS`/`PGRAPH_INTR`/`PFIFO_ENG` and performs the `_nv033468rm` `NV_PMC_ENABLE` bit 12 reset + FB flush + `0x100e60` fault clear automatically on module reload.
-- **Remaining 8/48 NVLink endpoints on `geodd03`:** 40/48 links train cleanly to `ACTIVE (3)` with zero CRC drops; the remaining 8 endpoints (`1a:L0, 1b:L0, 3e:L1, 89:L0/L1/L4, b2:L0/L4`) pass `RXCAL = 0x1f` (`5` in `HWCFG 0x59040001` with `intr=0`, `3` in `INIT 0x49000000` with `intr=0x10010000`).
+- **Remaining 8/48 NVLink endpoints on `<host>`:** 40/48 links train cleanly to `ACTIVE (3)` with zero CRC drops; the remaining 8 endpoints (`1a:L0, 1b:L0, 3e:L1, 89:L0/L1/L4, b2:L0/L4`) pass `RXCAL = 0x1f` (`5` in `HWCFG 0x59040001` with `intr=0`, `3` in `INIT 0x49000000` with `intr=0x10010000`).
 - **Multi-architecture GSP-RM offline verification:** `oracle_gsp_620.py` passes **19/19** `620.70.06` GSP-RM struct/ABI parity checks (`diffs: []`), alongside **869/869** workspace unit/oracle tests and `10/10` kernel ABI hygiene checks (`largest_stack: 1000`).
 

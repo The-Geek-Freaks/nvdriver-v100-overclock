@@ -62,11 +62,11 @@ Source types, private callbacks and several hardware contracts remain only
 partly recovered. No unimplemented operation is reported as hardware success.
 
 Evidence
-/home/geodd/nvidia-driver/analysis-580.178.04/reports/DEEP_DIVE.txt
-/home/geodd/nvidia-driver/analysis-580.178.04/reports/rust-driver-design.txt
+/home/<dev>/nvidia-driver/analysis-580.178.04/reports/DEEP_DIVE.txt
+/home/<dev>/nvidia-driver/analysis-580.178.04/reports/rust-driver-design.txt
 reports/ contains implementation/test provenance. abi/ and tests/ contain
 hash-linked fixtures. tools/ generates tables deterministically from evidence.
-The reference /home/geodd/open-gpu-kernel-modules is not modified.
+The reference /home/<dev>/open-gpu-kernel-modules is not modified.
 
 Active goal continuation
 The full objective is tracked in reports/parity-ledger.json. Current progress

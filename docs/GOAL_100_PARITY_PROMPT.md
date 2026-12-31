@@ -3,7 +3,7 @@
 ## Core Rule
 Do NOT sample "top N gaps" and stop. You MUST enumerate the COMPLETE surface of the original 580.178.04 driver binaries on disk (`target/stock-580-kmods/nvidia/nv-kernel.o_binary`, `target/stock-580-kmods/nvidia.ko`, `target/stock-580-kmods/nvidia-uvm.ko`, `target/stock-580-kmods/nvidia-modeset.ko`, `target/stock-580-kmods/nvidia-drm.ko`, `target/stock-580-kmods/nvidia-peermem.ko`, plus userspace callers `libcuda.so.1`, `libnvidia-ml.so.1`, `libGLX_nvidia.so`) using REA MCP tools (`inspect_kernel_module`, `inspect_with_objdump`, `open_binary`, `procedure_pseudo_code`, `procedure_assembly`, `procedure_callees`, `xrefs`, `build_reconstruction_obligation_ledger`, `evaluate_reconstruction_coverage`).
 
-Follow `AGENTS.md` strictly at all times (7-step REA-first loop, clean-room MIT `#![no_std]`, `geodd03` machine safety rules, and §3 review gate). Treat the shared Ghidra project as read-only.
+Follow `AGENTS.md` strictly at all times (7-step REA-first loop, clean-room MIT `#![no_std]`, `<host>` machine safety rules, and §3 review gate). Treat the shared Ghidra project as read-only.
 
 ## Step 1 — Build a Machine-Verified Closed-World Parity Ledger
 Maintain `tools/build_parity_ledger.py`, `reports/parity_ledger_580.json`, and `docs/PARITY_LEDGER.md` containing **every single item** extracted from the stock 580.178.04 binaries across all 8 domains:

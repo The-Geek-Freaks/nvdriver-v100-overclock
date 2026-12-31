@@ -1,7 +1,7 @@
 # Incident 2026-11-19: reboot hang after a PCI reset rehearsal
 
 Evidence category: original-driver observation and system logs. No `nvidia_rs` code was loaded.
-All times UTC, from `journalctl -b -1` on geodd03 and the pstore record
+All times UTC, from `journalctl -b -1` on <host> and the pstore record
 `/var/lib/systemd/pstore/7709781018638/dmesg.txt`.
 
 ## Timeline
@@ -11,7 +11,7 @@ All times UTC, from `journalctl -b -1` on geodd03 and the pstore record
 | 07:25:46 | `0000:b3:00.0` unbound from the original driver, `echo 1 > .../reset` (method `bus`, returned 0 in 0.2 s), rebound at 07:25:47 | kernel log, session transcript |
 | 07:27:57 | Original driver's first open fails after about 130 s; NULL dereference in `_nv028263rm`, reached from `_nv000790rm` -> `_nv000842rm` -> ... -> `_nv028312rm` -> `_nv028311rm`, in kernel thread `nv_open_q` (PID 920) | kernel log, pstore |
 | 07:27:57 onward | `nvidia-smi` and six `nv_open_q` threads in state `D`; every GPU open blocks | `ps` in the session |
-| 07:45:24 | `sudo reboot` issued; systemd logs `Stopping Session 4 of User geodd...` and nothing else, ever | journal |
+| 07:45:24 | `sudo reboot` issued; systemd logs `Stopping Session 4 of User <dev>...` and nothing else, ever | journal |
 | 07:45:49 | logind: `Failed to abandon session scope, ignoring: Connection timed out` | journal |
 | 07:48:59, 07:51:48 | logind: `Failed to start session scope ...: Connection timed out` (new logins) | journal |
 | 08:17:01 | cron hourly job still runs | journal |

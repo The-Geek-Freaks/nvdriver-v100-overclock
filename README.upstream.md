@@ -54,7 +54,7 @@ On Tesla V100 (`GV100`), `nvdriver` also supports opt-in HBM2 overclocking to 11
 | **PCIe Pinned H2D / D2H** (256 MiB) | `12.39 / 13.16 GB/s` | **`12.40 / 13.16 GB/s`** | **100% parity** |
 | **2-GPU NVLink 2.0 `NV2` Bidir / Unidir** | `94.0 / 48.1 GB/s` | **`96.98 / 48.49 GB/s`** | **+3.2% (25.781 Gbps)** |
 
-### Bare-Metal 8x Tesla V100-SXM2-32GB (`geodd03`, 256 GiB VRAM)
+### Bare-Metal 8x Tesla V100-SXM2-32GB (`<host>`, 256 GiB VRAM)
 
 | Workload | Measured on `nvidia_rs.ko` |
 |---|---|

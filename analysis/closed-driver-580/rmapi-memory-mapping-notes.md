@@ -11,7 +11,7 @@ is the *same source the original module was built from*, not a reimplementation)
 `reports/native-hello-original-580/syscalls-317735713.log`, **[E]** existing emulation oracle, **[I]** inference.
 
 Public tree root (abbreviated `$R`):
-`/home/geodd/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04`.
+`/home/<dev>/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04`.
 
 Status codes used below: OK 0, INVALID_ARGUMENT 0x1f, INVALID_BASE 0x20, INVALID_CLIENT 0x23, INVALID_FLAGS 0x29,
 INVALID_LIMIT 0x2e, INVALID_OBJECT 0x31, INVALID_OBJECT_HANDLE 0x33, INVALID_OBJECT_PARENT 0x36,

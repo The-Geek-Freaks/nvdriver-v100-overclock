@@ -1,10 +1,10 @@
 # Closed-driver study: shared brief for REA dossier agents
 
 Target: the NVIDIA 580.178.04 kernel RM object
-`/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary`
+`/home/<dev>/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia/nv-kernel.o_binary`
 (SHA-256 5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b), studied for a
 GV100 (Tesla V100, chip HAL 0x23, RM HAL 2) so that a standalone Rust driver in
-/home/geodd/nvidia-driver-rs can reproduce its behaviour. Read HANDOFF.md ("First hardware
+/home/<dev>/nvidia-driver-rs can reproduce its behaviour. Read HANDOFF.md ("First hardware
 execution", "Where to resume") first.
 
 ## Tools
@@ -19,9 +19,9 @@ execution", "Where to resume") first.
   and `decompile_all` (huge output). Requests are serialized across agents; be patient, retry on
   timeouts.
 - Secondary (already on disk, cheap to grep): inferred pseudocode for all 59,501 functions under
-  /home/geodd/nvidia-driver/analysis-580.178.04/decompiled/kernel-rm-all/ (functions/*/*.c, index
+  /home/<dev>/nvidia-driver/analysis-580.178.04/decompiled/kernel-rm-all/ (functions/*/*.c, index
   original-symbol-export-map.jsonl; analysis DB bases .data=0x00f7e890, .rodata=0x0111d660);
-  matching public source /home/geodd/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04
+  matching public source /home/<dev>/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04
   (names functions, structures and registers where the code is shared; closed-only code has no match);
   repo reports: reports/gv100-engine-hal-bindings.json (GV100 HAL slot -> body, properties),
   reports/gv100-hal-stub-bodies.json, reports/gpu-stage-engine-worklist.json (stage dispatch order),
@@ -30,7 +30,7 @@ execution", "Where to resume") first.
   reports/gv100-acr-bootstrap-analysis.json, and the *-validation.json reports for bodies already
   reproduced in Rust (src/nvidia/src; comments cite original symbols `_nv0xxxxxrm`).
 - Instruction emulation harnesses exist (tools/check_gpu_*_binary.py, interpreter
-  /home/geodd/.local/opt/rea-python/bin/python); you may run existing ones read-only but this is
+  /home/<dev>/.local/opt/rea-python/bin/python); you may run existing ones read-only but this is
   a study task, not an implementation task.
 
 ## Rules

@@ -55,7 +55,7 @@ validation is a separate checkpoint.
 
 Source guidance requested by user
 --------------------------------
-Consulted /home/geodd/open-gpu-kernel-modules: version.mk says620.70.06, not580.
+Consulted /home/<dev>/open-gpu-kernel-modules: version.mk says620.70.06, not580.
 Its src/nvidia/Makefile builds portable nv-kernel.o from srcs.mk, separate from
 kernel-open Linux glue; GPU code uses explicit engine managers/owners and phase
 ordering. This supports our separation of core software algorithms from Linux

@@ -218,7 +218,7 @@ You need the NVIDIA driver installed once more, to capture the seeds.
 | `v100_p0_gpc_ndiv` | 190 | core clock target (204 = 1530 MHz, 228 = 1710 MHz, 233 = top of the curve) |
 | `v100_p0_gpc_max_ndiv` | 204 | upper bound for the target; raise it to go past 1530 MHz |
 | `v100_p0_rail_extra_uv` | 0 | rail voltage above the curve point, capped under the PMU's limit |
-| `v100_hbm_ndiv` | 82 | HBM2 clock target (65 = 877.5 MHz, 82 = 1107 MHz) |
+| `v100_hbm_ndiv` | 0 | HBM2 clock target (0 = stock 877.5 MHz; opt-in: 65 = 877.5 MHz, 82 = 1107 MHz) |
 | `v100_hbm_max_ndiv` | 82 | upper bound for the HBM2 target, at most 85 (1147.5 MHz) |
 | `v100_internal_vram_mb` | 512 | MiB at the top of each V100's VRAM kept for the driver itself (192..1024, 0 = default; needs a module reload); the rest is the CUDA heap |
 | `v100_vf_period` | 1 | seconds between two readings of the PMU's curve |
@@ -268,6 +268,14 @@ You need the NVIDIA driver installed once more, to capture the seeds.
 - **Tested on one machine.** Eight V100-SXM2-32GB with one VBIOS, hours of
   load, not weeks. Other boards (PCIe V100, 16 GB, FHHL) have not run it.
   If you try one, please [tell us](../../issues/new?template=card-report.yml).
+- **Known limitation: PCIe V100 (reported).** On a Tesla
+  V100-PCIE-32GB the PMU start fails at PERF function 0x02 (VFE refresh,
+  `NV_ERR_NOT_SUPPORTED`), so the V/F path does not start. The reporter also saw
+  `nvidia_rs` stay loaded (`rmmod` answers "Module nvidia_rs is in use") until the
+  host was power cycled. Reported on two V100-PCIE-32GB cards in a Dell Precision
+  5820; not reproduced here. See [issue #2](https://github.com/The-Geek-Freaks/nvdriver-v100-overclock/issues/2).
+  The only board this driver was actually run on is the eight-card V100-SXM2-32GB
+  machine above.
 
 ## FAQ
 

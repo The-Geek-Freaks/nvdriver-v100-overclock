@@ -3,9 +3,9 @@
 Status: COMPLETE for the scope listed in section 8 ("what was / was not done"). Sections: 0 common, 1 class 0x40, 2 class 0x3e, 3 class 0x50a0, 4 class 0x71,
 5 PMA, 6 VA heap, 7 controls, 8 differences / doubts, Appendix A page-size setter.
 
-Source root `S` = `/home/geodd/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04/src/nvidia`.
+Source root `S` = `/home/<dev>/nvidia-driver/analysis-580.178.04/reference/open-gpu-kernel-modules-580.178.04/src/nvidia`.
 Line numbers are for that tree. "closed" = pseudocode under
-`/home/geodd/nvidia-driver/analysis-580.178.04/decompiled/kernel-rm-all/functions/`.
+`/home/<dev>/nvidia-driver/analysis-580.178.04/decompiled/kernel-rm-all/functions/`.
 
 ## 0. Common definitions
 
