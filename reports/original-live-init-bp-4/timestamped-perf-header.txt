@@ -4,7 +4,7 @@
 # data offset    : 712
 # data size      : 183904
 # feat offset    : 184616
-# hostname : geodd03
+# hostname : <host>
 # os release : 5.15.0-202-generic
 # perf version : 5.15.222
 # arch : x86_64
@@ -13,7 +13,7 @@
 # cpudesc : Intel(R) Xeon(R) Gold 6130 CPU @ 2.10GHz
 # cpuid : GenuineIntel,6,85,4
 # total memory : 263760268 kB
-# cmdline : /usr/lib/linux-tools-5.15.0-202/perf record --per-thread -T -o /home/geodd/nvidia-driver-rs/reports/original-live-init-bp-4/timestamped-perf.data -e mem:0xffffffffc2537040:x -e mem:0xffffffffc2536ffe:x -e mem:0xffffffffc20b7484:x -e mem:0xffffffffc20b761f:x --intr-regs=AX,DI,SI,DX -c 1 -m 512 --max-size 32M -- /home/geodd/nvidia-driver-rs/target/hardware-hello/native-hello /home/geodd/nvidia-driver-rs/target/hardware-hello/native_hello.sm70.cubin 0000:1a:00.0 317735713 
+# cmdline : /usr/lib/linux-tools-5.15.0-202/perf record --per-thread -T -o /home/<dev>/nvidia-driver-rs/reports/original-live-init-bp-4/timestamped-perf.data -e mem:0xffffffffc2537040:x -e mem:0xffffffffc2536ffe:x -e mem:0xffffffffc20b7484:x -e mem:0xffffffffc20b761f:x --intr-regs=AX,DI,SI,DX -c 1 -m 512 --max-size 32M -- /home/<dev>/nvidia-driver-rs/target/hardware-hello/native-hello /home/<dev>/nvidia-driver-rs/target/hardware-hello/native_hello.sm70.cubin 0000:1a:00.0 317735713 
 # event : name = mem:0xffffffffc2537040:x, , id = { 4380 }, type = 5, size = 128, { sample_period, sample_freq } = 1, sample_type = IP|TID|TIME|ID|REGS_INTR, read_format = ID, disabled = 1, mmap = 1, comm = 1, enable_on_exec = 1, task = 1, sample_id_all = 1, exclude_guest = 1, mmap2 = 1, comm_exec = 1, ksymbol = 1, bpf_event = 1, bp_type = 4, { bp_addr, config1 } = 0xffffffffc2537040, { bp_len, config2 } = 0x8, sample_regs_intr = 0x39
 # event : name = mem:0xffffffffc2536ffe:x, , id = { 4381 }, type = 5, size = 128, { sample_period, sample_freq } = 1, sample_type = IP|TID|TIME|ID|REGS_INTR, read_format = ID, disabled = 1, enable_on_exec = 1, sample_id_all = 1, exclude_guest = 1, bp_type = 4, { bp_addr, config1 } = 0xffffffffc2536ffe, { bp_len, config2 } = 0x8, sample_regs_intr = 0x39
 # event : name = mem:0xffffffffc20b7484:x, , id = { 4382 }, type = 5, size = 128, { sample_period, sample_freq } = 1, sample_type = IP|TID|TIME|ID|REGS_INTR, read_format = ID, disabled = 1, enable_on_exec = 1, sample_id_all = 1, exclude_guest = 1, bp_type = 4, { bp_addr, config1 } = 0xffffffffc20b7484, { bp_len, config2 } = 0x8, sample_regs_intr = 0x39

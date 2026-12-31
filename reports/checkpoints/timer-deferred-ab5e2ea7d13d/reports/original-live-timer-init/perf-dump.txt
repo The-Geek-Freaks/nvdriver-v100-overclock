@@ -1725,7 +1725,7 @@
 .  0080:  65 2d 68 65 6c 6c 6f 00 77 87 08 00 77 87 08 00  e-hello.w...w...
 .  0090:  e4 e7 8f ad dc 88 00 00 24 11 00 00 00 00 00 00  ........$.......
 
-150481386072036 0x3de8 [0xa0]: PERF_RECORD_MMAP2 558967/558967: [0x555f3e0a3000(0x43000) @ 0x17000 fd:00 2235074 2464576999]: r-xp /home/geodd/nvidia-driver-rs/target/hardware-hello/native-hello
+150481386072036 0x3de8 [0xa0]: PERF_RECORD_MMAP2 558967/558967: [0x555f3e0a3000(0x43000) @ 0x17000 fd:00 2235074 2464576999]: r-xp /home/<dev>/nvidia-driver-rs/target/hardware-hello/native-hello
 
 0x3e88 [0x90]: event: 10
 .
